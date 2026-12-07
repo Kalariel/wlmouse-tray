@@ -5,13 +5,15 @@
 //! | byte 1 | meaning            | payload                                  |
 //! |--------|--------------------|------------------------------------------|
 //! | `0x01` | DPI stage (button) | `[2]` = stage, 1-based                   |
-//! | `0x02` | active profile     | `[2]` = profile, 1-based                 |
+//! | `0x02` | active profile     | `[2]` = profile, 1-based (1..=`PERFIS`)  |
 //! | `0x03` | battery            | `[3]` = level %, `[4] == 1` charging     |
 //! | `0x04` | DPI stage          | `[3]` = stage, 1-based                   |
 //! | `0x06` | link               | `[2] == 0` asleep / gone, else connected |
 //!
 //! Byte 0 is the report ID. Everything here is pure, so it is tested with
 //! synthetic buffers.
+
+use wlmouse_core::model::PERFIS;
 
 use crate::device_worker::Poll;
 
@@ -48,9 +50,12 @@ pub fn decode(report: &[u8]) -> Option<Event> {
             charging: at(4) == 1,
         },
         0x06 => Event::Link { awake: at(2) != 0 },
-        0x02 => Event::Profile(at(2)),
-        0x01 => Event::DpiStage(at(2)),
-        0x04 => Event::DpiStage(at(3)),
+        // 1-based: 0 is not a profile / stage. Upstream ignores stage 0 and
+        // clamps the profile to 1..=PERFIS; a profile 0 is dropped here
+        // rather than guessed as profile 1.
+        0x02 if at(2) > 0 => Event::Profile(at(2).min(PERFIS as u8)),
+        0x01 if at(2) > 0 => Event::DpiStage(at(2)),
+        0x04 if at(3) > 0 => Event::DpiStage(at(3)),
         code => Event::Other(code),
     })
 }
@@ -177,6 +182,27 @@ mod tests {
             Some(Event::DpiStage(5))
         );
         assert_eq!(decode(&report(&[0x22, 0x01])), Some(Event::Other(0x22)));
+    }
+
+    #[test]
+    fn zero_profile_or_stage_is_not_one() {
+        assert_eq!(decode(&report(&[0x02, 0x00])), Some(Event::Other(0x02)));
+        assert_eq!(decode(&report(&[0x01, 0x00])), Some(Event::Other(0x01)));
+        assert_eq!(
+            decode(&report(&[0x04, 0x09, 0x00])),
+            Some(Event::Other(0x04))
+        );
+        // Profiles past the last one are clamped, as upstream does.
+        assert_eq!(
+            decode(&report(&[0x02, 0x09])),
+            Some(Event::Profile(PERFIS as u8))
+        );
+        // So nothing reaches the menu info.
+        let mut info = MouseInfo::NONE;
+        for r in [[0x02, 0x00], [0x01, 0x00]] {
+            assert!(!info.apply(&decode(&report(&r)).unwrap()));
+        }
+        assert_eq!(info, MouseInfo::NONE);
     }
 
     #[test]

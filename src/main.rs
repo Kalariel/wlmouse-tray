@@ -1,5 +1,6 @@
 //! wlmouse-tray: battery level of a WLMOUSE Beast Max mouse in the system tray.
 
+mod command_lock;
 mod config;
 mod demo;
 mod device_worker;
@@ -16,36 +17,38 @@ use device_worker::{RealMouse, SimulatedMouse, Timing, Worker};
 use tray::{TrayHandle, TrayState};
 
 const USAGE: &str = "\
-Usage : wlmouse-tray [--demo | --simulado | --hidraw]
+Usage : wlmouse-tray [--demo | --simulado]
+
+Sans option, suit la vraie souris : écoute ses notifications, l'interroge
+au démarrage, au réveil puis après 5 min sans nouvelles. Aucune commande
+pendant que wlmouse-app tourne ni quand le verrou
+$XDG_RUNTIME_DIR/wlmouse.lock est pris par un autre programme.
 
   --demo         fait défiler des états fictifs toutes les 2 s
   --simulado     lit une souris simulée dont l'état change toutes les 2 s
-  --hidraw       suit la vraie souris (expérimental) : écoute ses
-                 notifications, l'interroge au démarrage puis après 5 min
-                 sans nouvelles ; aucune commande pendant que wlmouse-app
-                 tourne
+  --hidraw       ancien nom du mode par défaut (accepté, sans effet)
   -h, --help     affiche cette aide
   -V, --version  affiche la version
 
-Sans option, l'icône affiche un niveau inconnu.
 WLMOUSE_TRAY_DEBUG=1 journalise les notifications brutes sur stderr.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// No device access yet: "unknown" level.
-    Idle,
+    /// The real mouse (default).
+    Real,
     Demo,
     Simulado,
-    Hidraw,
 }
 
 fn main() -> ExitCode {
-    let mut mode = Mode::Idle;
+    let mut chosen = None;
     for arg in std::env::args().skip(1) {
         let requested = match arg.as_str() {
             "--demo" => Mode::Demo,
             "--simulado" => Mode::Simulado,
-            "--hidraw" => Mode::Hidraw,
+            // Former opt-in for the real mouse, now the default: kept so
+            // existing autostart entries keep working.
+            "--hidraw" => Mode::Real,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -59,12 +62,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        if mode != Mode::Idle && mode != requested {
+        if chosen.is_some_and(|m| m != requested) {
             eprintln!("wlmouse-tray : --demo, --simulado et --hidraw s'excluent\n\n{USAGE}");
             return ExitCode::from(2);
         }
-        mode = requested;
+        chosen = Some(requested);
     }
+    let mode = chosen.unwrap_or(Mode::Real);
 
     let initial = match mode {
         Mode::Demo => demo::STATES[0],
@@ -89,13 +93,13 @@ fn main() -> ExitCode {
             sim = Some(mouse);
             Some(worker)
         }
-        Mode::Hidraw => Some(Worker::spawn(
-            RealMouse,
+        Mode::Real => Some(Worker::spawn(
+            RealMouse::default(),
             tray.clone(),
             initial,
             Timing::DEFAULT,
         )),
-        Mode::Idle | Mode::Demo => None,
+        Mode::Demo => None,
     };
     let worker = match worker.transpose() {
         Ok(worker) => worker,
@@ -119,7 +123,7 @@ fn main() -> ExitCode {
             }
             true
         }
-        Mode::Idle | Mode::Hidraw => true,
+        Mode::Real => true,
     };
     let ticking = matches!(mode, Mode::Demo | Mode::Simulado);
     wait_for_quit(&quit_rx, ticking, &mut tick);

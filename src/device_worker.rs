@@ -36,11 +36,23 @@
 //! state and the poll schedule depends on the events, so a single owner
 //! avoids locking and ordering questions, at the cost of a 250 ms slice.
 //!
-//! Without an event interface (or once reading it failed) the session falls
-//! back to polling every [`Timing::poll`] (30 s), as before.
+//! Without an event interface the session falls back to polling every
+//! [`Timing::poll`] (30 s). If reading it fails, the session polls the same
+//! way until the next rediscovery check, which tries to listen again.
 //!
-//! The command interface is never kept open between polls, and no command is
-//! sent while a `wlmouse-app` process is running.
+//! # Commands
+//!
+//! The command interface is never kept open between polls. Before each
+//! poll the worker:
+//!
+//! - waits until [`Timing::min_gap`] has passed since its last command,
+//!   across sessions (an unstable cable / receiver ordering must not turn
+//!   into a poll every [`Timing::rediscover`]);
+//! - skips it while a `wlmouse-app` process is running (the app does not
+//!   take the lock below);
+//! - tries the shared [`CommandLock`] (`$XDG_RUNTIME_DIR/wlmouse.lock`)
+//!   without waiting: if another program holds it, the poll is retried
+//!   after [`Timing::retry`]; otherwise it is held for the command only.
 
 use std::fs;
 use std::io;
@@ -57,6 +69,7 @@ use wlmouse_core::protocol::Frame;
 use wlmouse_core::simulado::MouseSimulado;
 use wlmouse_core::transport::{self, Ligacao, Transport};
 
+use crate::command_lock::{CommandLock, LockGuard};
 use crate::icon::IconState;
 use crate::tray::{TrayHandle, TrayState};
 use crate::vendor_events::{self, Event, MouseInfo};
@@ -113,6 +126,8 @@ pub struct Timing {
     /// Poll this long after the mouse reports waking up, to refresh the
     /// level and charging flag (unless a battery event comes first).
     pub wake: Duration,
+    /// Shortest delay between two commands, even across sessions.
+    pub min_gap: Duration,
 }
 
 impl Timing {
@@ -123,6 +138,7 @@ impl Timing {
         retry: Duration::from_secs(1),
         rediscover: Duration::from_secs(2),
         wake: Duration::from_secs(1),
+        min_gap: Duration::from_secs(5),
     };
 }
 
@@ -191,6 +207,15 @@ pub fn next_state(prev: TrayState, poll: &Poll) -> TrayState {
     TrayState { device, ..prev }
 }
 
+/// Whether `state` lacks a fresh battery reading: disconnected, asleep, or
+/// no level yet. Only then is a wake-up worth a poll.
+pub fn level_stale(state: &TrayState) -> bool {
+    match state.device {
+        IconState::Disconnected => true,
+        IconState::Present { level, asleep, .. } => asleep || level.is_none(),
+    }
+}
+
 /// Maps the result of `Device::bateria()` to a [`Poll`].
 pub fn classify(result: Res<(u8, bool)>) -> Poll {
     match result {
@@ -251,11 +276,27 @@ pub trait Connector: Send + 'static {
     /// Whether another program owns the command channel right now, in which
     /// case no command is sent (listening goes on).
     fn busy(&mut self) -> bool;
+
+    /// The lock to hold while sending a command, if any.
+    fn command_lock(&self) -> Option<&CommandLock> {
+        None
+    }
 }
 
 /// The real mouse, through its vendor interfaces on `/dev/hidrawN` (cable
 /// preferred over the receiver, as `transport::procurar` sorts them).
-pub struct RealMouse;
+pub struct RealMouse {
+    pub lock: CommandLock,
+}
+
+impl Default for RealMouse {
+    /// With the lock at [`crate::command_lock::default_path`].
+    fn default() -> RealMouse {
+        RealMouse {
+            lock: CommandLock::new(crate::command_lock::default_path()),
+        }
+    }
+}
 
 impl Connector for RealMouse {
     fn find(&mut self) -> Option<Found> {
@@ -285,6 +326,10 @@ impl Connector for RealMouse {
     fn busy(&mut self) -> bool {
         process_running(Path::new("/proc"), APP_PROCESS)
     }
+
+    fn command_lock(&self) -> Option<&CommandLock> {
+        Some(&self.lock)
+    }
 }
 
 /// Whether a process whose `comm` is `name` shows up under `proc_dir`
@@ -311,6 +356,8 @@ pub fn process_running(proc_dir: &Path, name: &str) -> bool {
 struct EventQueue {
     reports: Mutex<Vec<Vec<u8>>>,
     ready: Condvar,
+    /// The next read fails (then clears it), like a broken event node.
+    fail: AtomicBool,
 }
 
 /// `wlmouse_core`'s simulated mouse, plus what the simulator itself does
@@ -381,6 +428,24 @@ impl SimulatedMouse {
     #[cfg(test)]
     pub fn set_busy(&self, busy: bool) {
         self.busy.store(busy, Ordering::SeqCst);
+    }
+
+    /// Makes the next read on the event interface fail once, while the
+    /// mouse stays plugged in.
+    #[cfg(test)]
+    pub fn break_events(&self) {
+        if let Some(q) = &self.events {
+            q.fail.store(true, Ordering::SeqCst);
+            q.ready.notify_all();
+        }
+    }
+
+    /// Whether [`SimulatedMouse::break_events`] has not hit a read yet.
+    #[cfg(test)]
+    pub fn events_broken(&self) -> bool {
+        self.events
+            .as_ref()
+            .is_some_and(|q| q.fail.load(Ordering::SeqCst))
     }
 
     /// Sets what the simulated mouse answers to commands.
@@ -490,6 +555,9 @@ impl EventSource for SimulatedEvents {
         let mut reports = lock(&q.reports);
         loop {
             self.sim.check_plugged()?;
+            if q.fail.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("interface d'événements simulée cassée"));
+            }
             if !reports.is_empty() {
                 let report = reports.remove(0);
                 let n = report.len().min(buf.len());
@@ -567,6 +635,8 @@ impl Worker {
                     timing,
                     stop: stop_rx,
                     last_error: None,
+                    last_poll: None,
+                    lock_warned: false,
                 };
                 run.main();
             })?;
@@ -602,6 +672,10 @@ struct Run<C, S> {
     stop: mpsc::Receiver<()>,
     /// Last error printed, to report each distinct failure once.
     last_error: Option<String>,
+    /// End of the last command sent, for [`Timing::min_gap`].
+    last_poll: Option<Instant>,
+    /// Whether the lock file failing to open was reported already.
+    lock_warned: bool,
 }
 
 impl<C: Connector, S: StateSink> Run<C, S> {
@@ -667,15 +741,20 @@ impl<C: Connector, S: StateSink> Run<C, S> {
     /// Follows `found` until discovery picks something else.
     fn session(&mut self, found: &Found) -> Flow {
         debug!("session : {} ({})", found.path.display(), found.link.nome());
+        // Whether to try `listen` again at the next rediscovery check (it
+        // failed to open, or reading it failed).
+        let mut relisten = false;
         let mut events = match self.connector.listen(found) {
             Ok(events) => events,
             Err(e) => {
                 self.error(open_error("l'interface d'événements", &e));
+                relisten = true;
                 None
             }
         };
         let mut buf = [0u8; 64];
         let mut busy_reported = false;
+        let mut lock_busy_reported = false;
         let now = Instant::now();
         let mut next_poll = now;
         let mut next_find = now + self.timing.rediscover;
@@ -683,18 +762,23 @@ impl<C: Connector, S: StateSink> Run<C, S> {
         loop {
             let now = Instant::now();
             if now >= next_poll {
-                // TODO(round 6): also take an exclusive flock on
-                // $XDG_RUNTIME_DIR/wlmouse.lock (shared with wlmouse-app)
-                // for the duration of the command.
-                if self.connector.busy() {
+                let earliest = self.last_poll.map(|t| t + self.timing.min_gap);
+                if let Some(earliest) = earliest.filter(|&t| t > now) {
+                    // Too soon after the last command, maybe from the
+                    // previous session.
+                    next_poll = earliest;
+                } else if self.connector.busy() {
                     if !busy_reported {
                         debug!("{APP_PROCESS} en cours : pas de commande, écoute seule");
                         busy_reported = true;
                     }
                     next_poll = now + self.timing.poll;
-                } else {
+                } else if let Some(guard) = self.take_lock() {
                     busy_reported = false;
+                    lock_busy_reported = false;
                     let poll = poll_at(&mut self.connector, found);
+                    drop(guard);
+                    self.last_poll = Some(Instant::now());
                     debug!("lecture : {poll:?}");
                     let answered = poll.answered();
                     if poll == Poll::Absent {
@@ -710,6 +794,12 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                         } else {
                             self.timing.poll
                         };
+                } else {
+                    if !lock_busy_reported {
+                        debug!("verrou des commandes occupé : lecture reportée");
+                        lock_busy_reported = true;
+                    }
+                    next_poll = now + self.timing.retry;
                 }
             }
 
@@ -720,6 +810,17 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     return Flow::Continue;
                 }
                 next_find = now + self.timing.rediscover;
+                if relisten {
+                    match self.connector.listen(found) {
+                        Ok(source) => {
+                            debug!("écoute rétablie : {}", source.is_some());
+                            events = source;
+                            relisten = false;
+                        }
+                        // Already reported once; retried at the next check.
+                        Err(e) => debug!("interface d'événements toujours indisponible : {e}"),
+                    }
+                }
             }
 
             let timeout = next_poll
@@ -744,7 +845,9 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     let now = Instant::now();
                     match event {
                         Event::Battery { .. } => next_poll = now + self.timing.fallback,
-                        Event::Link { awake: true } => {
+                        // Refresh only what the wake-up leaves unknown: a
+                        // link event while awake with a level changes nothing.
+                        Event::Link { awake: true } if level_stale(&self.state) => {
                             next_poll = next_poll.min(now + self.timing.wake);
                         }
                         _ => {}
@@ -755,12 +858,42 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 }
                 Err(e) => {
                     // Unplugged (hang-up) or broken: rediscover now; if the
-                    // same device is still picked, carry on by polling.
+                    // same device is still picked, poll meanwhile and listen
+                    // again at that check.
                     debug!("interface d'événements perdue : {e}");
                     events = None;
+                    relisten = true;
                     next_find = Instant::now();
                     next_poll = next_poll.min(Instant::now() + self.timing.poll);
                 }
+            }
+        }
+    }
+
+    /// Tries the connector's command lock. `None`: another program holds
+    /// it, skip this command. `Some(guard)`: go ahead, releasing `guard`
+    /// right after; the guard itself is `None` when there is no lock, or
+    /// its file cannot be opened (reported once: the lock is advisory, the
+    /// command still goes out).
+    fn take_lock(&mut self) -> Option<Option<LockGuard>> {
+        let Some(lock) = self.connector.command_lock().cloned() else {
+            return Some(None);
+        };
+        match lock.try_acquire() {
+            Ok(Some(guard)) => Some(Some(guard)),
+            Ok(None) => None,
+            Err(e) => {
+                let msg = format!(
+                    "verrou {} : {e} (commande envoyée sans verrou)",
+                    lock.path.display()
+                );
+                if self.lock_warned {
+                    debug!("{msg}");
+                } else {
+                    eprintln!("wlmouse-tray : {msg}");
+                    self.lock_warned = true;
+                }
+                Some(None)
             }
         }
     }
@@ -843,6 +976,7 @@ mod tests {
         retry: Duration::from_millis(10),
         rediscover: Duration::from_millis(10),
         wake: Duration::from_millis(10),
+        min_gap: Duration::ZERO,
     };
 
     /// Polls only at the start of a session: events must do the rest.
@@ -852,6 +986,7 @@ mod tests {
         retry: Duration::from_millis(10),
         rediscover: Duration::from_millis(10),
         wake: Duration::from_secs(3600),
+        min_gap: Duration::ZERO,
     };
 
     #[test]
@@ -1190,6 +1325,7 @@ mod tests {
                 retry: Duration::from_secs(3600),
                 rediscover: Duration::from_secs(3600),
                 wake: Duration::from_secs(3600),
+                min_gap: Duration::ZERO,
             };
             let worker = Worker::spawn(sim, tx, TrayState::UNKNOWN, timing).unwrap();
             assert_eq!(recv(&rx), present(Some(82), false, false));
@@ -1215,5 +1351,217 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         worker.stop();
+    }
+
+    #[test]
+    fn stale_levels() {
+        assert!(level_stale(&DISCONNECTED));
+        assert!(level_stale(&TrayState::UNKNOWN));
+        assert!(level_stale(&present(Some(40), false, true)));
+        assert!(level_stale(&present(None, false, false)));
+        assert!(!level_stale(&present(Some(40), true, false)));
+    }
+
+    /// A [`SimulatedMouse`] behind the command lock at `lock`, counting the
+    /// commands and whether the lock was held while each was sent.
+    struct Probe {
+        sim: SimulatedMouse,
+        lock: CommandLock,
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        /// Set when a command was sent while the lock was free.
+        unlocked_command: Arc<AtomicBool>,
+    }
+
+    impl Probe {
+        fn new(sim: &SimulatedMouse, lock: &CommandLock) -> Probe {
+            Probe {
+                sim: sim.clone(),
+                lock: lock.clone(),
+                opens: Arc::default(),
+                unlocked_command: Arc::default(),
+            }
+        }
+    }
+
+    impl Connector for Probe {
+        fn find(&mut self) -> Option<Found> {
+            self.sim.find()
+        }
+
+        fn open(&mut self, found: &Found) -> io::Result<Device> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            // The worker must hold the lock now: taking it must fail.
+            if let Ok(Some(_)) = self.lock.try_acquire() {
+                self.unlocked_command.store(true, Ordering::SeqCst);
+            }
+            self.sim.open(found)
+        }
+
+        fn listen(&mut self, found: &Found) -> io::Result<Option<Box<dyn EventSource>>> {
+            self.sim.listen(found)
+        }
+
+        fn busy(&mut self) -> bool {
+            self.sim.busy()
+        }
+
+        fn command_lock(&self) -> Option<&CommandLock> {
+            Some(&self.lock)
+        }
+    }
+
+    /// A lock file in a fresh temporary directory (never the real path).
+    fn temp_lock(name: &str) -> (PathBuf, CommandLock) {
+        let dir =
+            std::env::temp_dir().join(format!("wlmouse-tray-worker-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = CommandLock::new(dir.join(crate::command_lock::FILE_NAME));
+        (dir, lock)
+    }
+
+    #[test]
+    fn worker_skips_polls_while_the_lock_is_held() {
+        let (dir, lock) = temp_lock("busy");
+        let held = lock.try_acquire().unwrap().expect("free lock");
+        let sim = sim_events();
+        let probe = Probe::new(&sim, &lock);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, FAST).unwrap();
+
+        // Held elsewhere: no command at all, retried every `retry`.
+        thread::sleep(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        // Events still go through.
+        sim.emit(&battery(55, false));
+        assert_eq!(recv(&rx), present(Some(55), false, false));
+
+        // Released: the retried poll goes out.
+        drop(held);
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        assert!(opens.load(Ordering::SeqCst) >= 1);
+        worker.stop();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_holds_the_lock_only_during_the_command() {
+        let (dir, lock) = temp_lock("held");
+        let sim = sim_events();
+        let probe = Probe::new(&sim, &lock);
+        let unlocked = probe.unlocked_command.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        assert!(!unlocked.load(Ordering::SeqCst), "command sent unlocked");
+        // Now listening: the lock is free again.
+        assert!(lock.try_acquire().unwrap().is_some());
+        worker.stop();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_polls_anyway_when_the_lock_file_cannot_open() {
+        let (dir, _) = temp_lock("noopen");
+        let lock = CommandLock::new(dir.join("missing").join("wlmouse.lock"));
+        let sim = sim();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(Probe::new(&sim, &lock), tx, TrayState::UNKNOWN, FAST).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        worker.stop();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wake_poll_only_when_the_level_is_stale() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("wake");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            wake: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Awake with a level: a "link up" event is no reason to poll.
+        sim.emit(&link(true));
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(rx.try_recv().is_err());
+
+        // Asleep, then awake: the wake poll refreshes the level.
+        sim.emit(&link(false));
+        assert_eq!(recv(&rx), present(Some(82), false, true));
+        sim.set_battery(70, true, false);
+        sim.emit(&link(true));
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        assert_eq!(recv(&rx), present(Some(70), true, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn worker_listens_again_after_a_read_error() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        // Polls only at session start: without listening again, the battery
+        // event below would never be seen.
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+
+        sim.break_events();
+        let t0 = Instant::now();
+        while sim.events_broken() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "read error not hit");
+            thread::sleep(Duration::from_millis(5));
+        }
+        sim.emit(&battery(44, false));
+        assert_eq!(recv(&rx), present(Some(44), false, false));
+        worker.stop();
+    }
+
+    #[test]
+    fn min_gap_between_polls_across_sessions() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("gap");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            min_gap: Duration::from_millis(600),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        let t0 = Instant::now();
+
+        // The link flips back and forth: sessions end every `rediscover`
+        // (10 ms), but polls stay `min_gap` apart.
+        sim.set_battery(83, true, false);
+        for i in 0..6 {
+            sim.set_link(if i % 2 == 0 {
+                Ligacao::Cabo
+            } else {
+                Ligacao::Receptor8k
+            });
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "polled too soon");
+        assert_eq!(recv(&rx), present(Some(83), true, false));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(500),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
     }
 }

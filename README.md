@@ -6,9 +6,8 @@ L'icône affiche directement le pourcentage, colorée selon le niveau,
 entourée d'un cadre doré pendant la charge, avec un « zz » quand la souris est en veille.
 
 **État : en développement.** L'icône de notification et le suivi de la
-batterie fonctionnent. Sans option, l'icône affiche encore un
-niveau inconnu : la lecture de la vraie souris n'est activée qu'avec
-`--hidraw` (expérimental, voir plus bas).
+batterie de la vraie souris fonctionnent ; la configuration et les
+notifications de batterie faible sont à venir.
 
 ## Crédits
 
@@ -23,6 +22,39 @@ cargo build --release
 ```
 
 Le binaire se trouve ensuite dans `target/release/wlmouse-tray`.
+
+## Utilisation
+
+```sh
+cargo run --release
+```
+
+Sans option, le démon suit la vraie souris (câble préféré au récepteur ;
+le changement est détecté en 2 secondes). Il écoute passivement les
+notifications de la souris (batterie, veille, profil, DPI), sans gêner les
+autres programmes, et ne l'interroge qu'au démarrage, au réveil, et après
+5 minutes sans nouvelle de la batterie (toutes les 30 secondes si la souris
+n'a pas d'interface de notifications), jamais plus d'une fois toutes les
+5 secondes.
+
+Avant chaque commande, il prend sans attendre un verrou exclusif
+(`flock`) sur `$XDG_RUNTIME_DIR/wlmouse.lock` (à défaut
+`/run/user/<uid>/wlmouse.lock`, sinon `/tmp/wlmouse-<uid>.lock`) et le
+relâche aussitôt la commande finie ; si un autre programme le tient, la
+lecture est reportée d'une seconde. Le configurateur officiel ne prenant
+pas ce verrou, aucune commande n'est non plus envoyée tant qu'un processus
+`wlmouse-app` tourne.
+
+L'ancienne option `--hidraw` est toujours acceptée et ne change rien.
+
+Pour voir les notifications brutes et les lectures sur la sortie d'erreur :
+
+```sh
+WLMOUSE_TRAY_DEBUG=1 cargo run --release
+```
+
+Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
+par l'utilisateur (règle udev, par exemple via le groupe `users`).
 
 ## Démonstration
 
@@ -45,24 +77,6 @@ notifie comme la vraie souris :
 ```sh
 cargo run --release -- --simulado
 ```
-
-`--hidraw` suit la vraie souris (câble préféré au récepteur ; le
-changement est détecté en 2 secondes). Il écoute passivement les
-notifications de la souris (batterie, veille, profil, DPI), sans gêner les
-autres programmes, et ne l'interroge qu'au démarrage, au réveil, et après
-5 minutes sans nouvelle de la batterie (toutes les 30 secondes si la souris
-n'a pas d'interface de notifications). Aucune commande n'est envoyée tant
-qu'un processus `wlmouse-app` tourne. Expérimental : il n'y a pas encore de
-verrou partagé avec le configurateur.
-
-Pour voir les notifications brutes et les lectures sur la sortie d'erreur :
-
-```sh
-WLMOUSE_TRAY_DEBUG=1 cargo run --release -- --hidraw
-```
-
-Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
-par l'utilisateur (règle udev, par exemple via le groupe `users`).
 
 ## Licence
 

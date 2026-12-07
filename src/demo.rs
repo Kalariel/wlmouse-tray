@@ -76,6 +76,7 @@ pub const SIM_TIMING: Timing = Timing {
     retry: Duration::from_secs(1),
     rediscover: Duration::from_secs(1),
     wake: Duration::from_millis(300),
+    min_gap: Duration::from_secs(1),
 };
 
 /// Applies `step` to the simulated mouse and notifies it as the real mouse
