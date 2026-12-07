@@ -777,7 +777,7 @@ mod tests {
     }
 
     fn has_colour(p: &Pixmap, c: Rgba) -> bool {
-        p.data.as_chunks::<4>().0.iter().any(|px| *px == c)
+        p.data.as_chunks::<4>().0.contains(&c)
     }
 
     #[test]
