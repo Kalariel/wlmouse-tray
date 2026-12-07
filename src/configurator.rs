@@ -1,5 +1,5 @@
 //! The official configurator, `wlmouse-app`: found in `PATH` for the
-//! "Ouvrir le configurateur" menu entry, and launched detached from it.
+//! "Open configurator" menu entry, and launched detached from it.
 //!
 //! The lookup runs each time the menu is built (a `stat` per `PATH`
 //! entry), on the `PATH` the daemon started with: installing or removing

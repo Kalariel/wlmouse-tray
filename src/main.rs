@@ -1,9 +1,11 @@
 //! wlmouse-tray: battery level of a WLMOUSE Beast Max mouse in the system tray.
 
 mod command_lock;
+mod config;
 mod configurator;
 mod demo;
 mod device_worker;
+mod i18n;
 mod icon;
 mod mouse_settings;
 mod notify;
@@ -14,26 +16,9 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use device_worker::{RealMouse, SimulatedMouse, Timing, Worker};
+use i18n::{Lang, SharedLang};
 use notify::{AlertingSink, Notifier};
 use tray::{TrayHandle, TrayState};
-
-const USAGE: &str = "\
-Usage : wlmouse-tray [--demo | --simulado]
-
-Sans option, suit la vraie souris : écoute ses notifications, l'interroge
-au démarrage, au réveil puis après 5 min sans nouvelles. Un clic gauche
-sur l'icône l'interroge dès que possible ; le clic droit ouvre le menu (DPI,
-profil, polling). Aucune commande
-pendant que wlmouse-app tourne ni quand le verrou
-$XDG_RUNTIME_DIR/wlmouse.lock est pris par un autre programme.
-
-  --demo         fait défiler des états fictifs toutes les 2 s
-  --simulado     lit une souris simulée dont l'état change toutes les 2 s
-  --hidraw       ancien nom du mode par défaut (accepté, sans effet)
-  -h, --help     affiche cette aide
-  -V, --version  affiche la version
-
-WLMOUSE_TRAY_DEBUG=1 journalise les notifications brutes sur stderr.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -44,6 +29,16 @@ enum Mode {
 }
 
 fn main() -> ExitCode {
+    // Language: the setting saved from the menu, else the system's.
+    let config_path = config::path_from_env();
+    let lang_choice = config_path
+        .as_deref()
+        .map(|path| config::load(path, &mut |msg| eprintln!("wlmouse-tray : {msg}")))
+        .unwrap_or_default()
+        .lang;
+    let lang = SharedLang::new(lang_choice.resolve(Lang::from_env));
+    let texts = lang.get();
+
     let mut chosen = None;
     for arg in std::env::args().skip(1) {
         let requested = match arg.as_str() {
@@ -53,7 +48,7 @@ fn main() -> ExitCode {
             // existing autostart entries keep working.
             "--hidraw" => Mode::Real,
             "-h" | "--help" => {
-                println!("{USAGE}");
+                println!("{}", texts.usage());
                 return ExitCode::SUCCESS;
             }
             "-V" | "--version" => {
@@ -61,12 +56,12 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("wlmouse-tray : argument inconnu « {other} »\n\n{USAGE}");
+                eprintln!("{}", texts.unknown_argument(other));
                 return ExitCode::from(2);
             }
         };
         if chosen.is_some_and(|m| m != requested) {
-            eprintln!("wlmouse-tray : --demo, --simulado et --hidraw s'excluent\n\n{USAGE}");
+            eprintln!("{}", texts.exclusive_modes());
             return ExitCode::from(2);
         }
         chosen = Some(requested);
@@ -79,7 +74,13 @@ fn main() -> ExitCode {
     };
 
     let (quit_tx, quit_rx) = mpsc::channel();
-    let tray = match TrayHandle::spawn(initial.clone(), quit_tx) {
+    let tray = match TrayHandle::spawn(
+        initial.clone(),
+        quit_tx,
+        lang.clone(),
+        lang_choice,
+        config_path,
+    ) {
         Ok(tray) => tray,
         Err(e) => {
             eprintln!("wlmouse-tray : impossible de créer l'icône de notification : {e}");
@@ -91,7 +92,7 @@ fn main() -> ExitCode {
     // simulated mouse); the demo only drives the icon.
     let notifier = match mode {
         Mode::Demo => None,
-        _ => match Notifier::spawn() {
+        _ => match Notifier::spawn(lang) {
             Ok(notifier) => Some(notifier),
             Err(e) => {
                 eprintln!("wlmouse-tray : impossible de lancer les notifications : {e}");
@@ -167,14 +168,14 @@ fn main() -> ExitCode {
 /// Why [`wait_for_quit`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quit {
-    /// "Quitter" was picked: the only clean exit.
+    /// "Quit" was picked: the only clean exit.
     Requested,
     /// The tray thread is gone (its sender dropped, or it stopped taking
     /// states).
     TrayGone,
 }
 
-/// Blocks until "Quitter" is picked or the tray is gone. When `ticking`,
+/// Blocks until "Quit" is picked or the tray is gone. When `ticking`,
 /// calls `tick` every [`demo::STEP`] meanwhile; `tick` returning `false`
 /// (tray stopped) ends the wait too.
 fn wait_for_quit(quit: &Receiver<()>, ticking: bool, tick: &mut dyn FnMut() -> bool) -> Quit {

@@ -23,8 +23,9 @@ use std::thread;
 use notify_rust::{Notification, Urgency};
 
 use crate::device_worker::StateSink;
+use crate::i18n::{Lang, SharedLang};
 use crate::icon::IconState;
-use crate::tray::{TrayState, DEVICE_NAME};
+use crate::tray::TrayState;
 
 /// First warning: level at or below this percentage, not charging.
 pub const LOW: u8 = 20;
@@ -50,16 +51,16 @@ pub enum Alert {
 }
 
 impl Alert {
-    /// Notification title, e.g. "Souris Beast Max : 20 %".
-    pub fn summary(&self) -> String {
+    /// Notification title in `lang`, e.g. "Beast Max mouse: 20%".
+    pub fn summary(&self, lang: Lang) -> String {
         let (Alert::Low(level) | Alert::Critical(level)) = *self;
-        format!("Souris {DEVICE_NAME} : {} %", level.min(100))
+        lang.battery_summary(level.min(100))
     }
 
-    pub fn body(&self) -> &'static str {
+    pub fn body(&self, lang: Lang) -> &'static str {
         match self {
-            Alert::Low(_) => "Pense à la brancher.",
-            Alert::Critical(_) => "Batterie presque vide : branche-la maintenant.",
+            Alert::Low(_) => lang.low_body(),
+            Alert::Critical(_) => lang.critical_body(),
         }
     }
 
@@ -168,15 +169,16 @@ impl<S: StateSink> StateSink for AlertingSink<S> {
 
 /// Handle on the notification thread. The thread ends when every sender
 /// (this handle and the sinks) is dropped; it is not joined, so a D-Bus call
-/// stuck at exit cannot delay "Quitter".
+/// stuck at exit cannot delay "Quit".
 pub struct Notifier {
     alerts: Sender<Alert>,
 }
 
 impl Notifier {
-    /// Starts the thread showing notifications through D-Bus.
-    pub fn spawn() -> std::io::Result<Notifier> {
-        Notifier::spawn_with(show)
+    /// Starts the thread showing notifications through D-Bus, in the
+    /// language `lang` holds when each one is shown.
+    pub fn spawn(lang: SharedLang) -> std::io::Result<Notifier> {
+        Notifier::spawn_with(move |alert, replaces| show(alert, replaces, lang.get()))
     }
 
     /// [`Notifier::spawn`] with the delivery injected. `deliver` gets the
@@ -219,12 +221,12 @@ fn deliver_all(
     }
 }
 
-/// Shows `alert` through `org.freedesktop.Notifications`.
-fn show(alert: Alert, replaces: Option<u32>) -> Result<u32, String> {
+/// Shows `alert` in `lang` through `org.freedesktop.Notifications`.
+fn show(alert: Alert, replaces: Option<u32>, lang: Lang) -> Result<u32, String> {
     let mut n = Notification::new();
     n.appname(APP_NAME)
-        .summary(&alert.summary())
-        .body(alert.body())
+        .summary(&alert.summary(lang))
+        .body(alert.body(lang))
         .icon(ICON)
         .urgency(alert.urgency());
     if let Some(id) = replaces {
@@ -404,10 +406,19 @@ mod tests {
     }
 
     #[test]
-    fn texts_are_french() {
-        assert_eq!(Alert::Low(20).summary(), "Souris Beast Max : 20 %");
-        assert_eq!(Alert::Low(20).body(), "Pense à la brancher.");
-        assert_eq!(Alert::Critical(9).summary(), "Souris Beast Max : 9 %");
+    fn texts_in_both_languages() {
+        assert_eq!(Alert::Low(20).summary(Lang::Fr), "Souris Beast Max : 20 %");
+        assert_eq!(Alert::Low(20).body(Lang::Fr), "Pense à la brancher.");
+        assert_eq!(
+            Alert::Critical(9).summary(Lang::Fr),
+            "Souris Beast Max : 9 %"
+        );
+        assert_eq!(Alert::Low(20).summary(Lang::En), "Beast Max mouse: 20%");
+        assert_eq!(Alert::Low(20).body(Lang::En), "Remember to plug it in.");
+        assert_eq!(
+            Alert::Critical(9).body(Lang::En),
+            "Battery almost empty: plug it in now."
+        );
         assert_eq!(Alert::Low(20).urgency(), Urgency::Normal);
         assert_eq!(Alert::Critical(9).urgency(), Urgency::Critical);
     }
@@ -501,7 +512,8 @@ mod tests {
     #[test]
     #[ignore = "shows notifications on the desktop"]
     fn shows_real_notifications() {
-        let id = show(Alert::Low(20), None).unwrap();
-        show(Alert::Critical(9), Some(id)).unwrap();
+        let lang = Lang::from_env();
+        let id = show(Alert::Low(20), None, lang).unwrap();
+        show(Alert::Critical(9), Some(id), lang).unwrap();
     }
 }

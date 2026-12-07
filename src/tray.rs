@@ -7,21 +7,26 @@
 //! tray host. A left click on the icon asks the device worker for a battery
 //! reading ([`TrayHandle::set_remote`]); a right click opens the menu, whose
 //! DPI / profile / polling submenus ask the worker for a change. When
-//! `wlmouse-app` is in `PATH`, "Ouvrir le configurateur" launches it.
+//! `wlmouse-app` is in `PATH`, "Open configurator" launches it. The
+//! language submenu switches the interface between the system language,
+//! English and French, and saves the choice.
 //!
 //! The menu always shows the published settings, never what was just
 //! picked: the check moves once the mouse has acknowledged the change and
 //! the worker has published it (the host re-reads the menu after a click).
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, Status, ToolTip};
 
+use crate::config;
 use crate::configurator;
 use crate::device_worker::Remote;
+use crate::i18n::{Lang, LangChoice, SharedLang, LANGUAGE_MENU};
 use crate::icon::{self, IconState};
 use crate::mouse_settings::{Change, MouseSettings};
 
@@ -76,11 +81,11 @@ pub fn dpi_label((x, y): (u16, u16)) -> String {
     }
 }
 
-/// Menu label of profile `p` (0-based): its name, else "Profil N".
-pub fn profile_label(settings: &MouseSettings, p: usize) -> String {
+/// Menu label of profile `p` (0-based): its name, else "Profile N".
+pub fn profile_label(settings: &MouseSettings, p: usize, lang: Lang) -> String {
     match settings.profile_names.get(p).map(|n| n.trim()) {
         Some(name) if !name.is_empty() => name.to_owned(),
-        _ => format!("Profil {}", p + 1),
+        _ => lang.profile_n(p + 1),
     }
 }
 impl TrayState {
@@ -95,25 +100,25 @@ impl TrayState {
         blocked: None,
     };
 
-    /// Short French description of the state, without the device name
-    /// (e.g. "78 %", "42 % — en charge", "souris non détectée").
-    pub fn summary(&self) -> String {
+    /// Short description of the state in `lang`, without the device name
+    /// (e.g. "78%", "42% — charging", "mouse not detected").
+    pub fn summary(&self, lang: Lang) -> String {
         match self.device {
-            IconState::Disconnected => "souris non détectée".to_owned(),
+            IconState::Disconnected => lang.not_detected().to_owned(),
             IconState::Present {
                 level,
                 charging,
                 asleep,
             } => {
-                let pct = level.map(|l| format!("{} %", l.min(100)));
+                let pct = level.map(|l| lang.percent(l.min(100)));
                 let mut s = match (asleep, &pct) {
-                    (true, Some(p)) => format!("en veille (dernier niveau {p})"),
-                    (true, None) => "en veille (niveau inconnu)".to_owned(),
+                    (true, Some(p)) => lang.asleep_last(p),
+                    (true, None) => lang.asleep_unknown().to_owned(),
                     (false, Some(p)) => p.clone(),
-                    (false, None) => "niveau inconnu".to_owned(),
+                    (false, None) => lang.unknown_level().to_owned(),
                 };
                 if charging {
-                    s.push_str(" — en charge");
+                    s.push_str(lang.charging_suffix());
                 }
                 s
             }
@@ -121,9 +126,9 @@ impl TrayState {
     }
 
     /// One-line status with the device name, used as tooltip title and as
-    /// the menu info line (e.g. "Beast Max — 78 %").
-    pub fn status_line(&self) -> String {
-        format!("{DEVICE_NAME} — {}", self.summary())
+    /// the menu info line (e.g. "Beast Max — 78%").
+    pub fn status_line(&self, lang: Lang) -> String {
+        format!("{DEVICE_NAME} — {}", self.summary(lang))
     }
 
     /// Whether the settings can be changed now: known, mouse awake, no other
@@ -139,23 +144,23 @@ impl TrayState {
     /// the settings are stale (a profile change is being read: their
     /// values belong to the previous profile). The profile submenu then
     /// already shows the new profile, as notified by the mouse.
-    pub fn menu_choices(&self) -> [Choices; 3] {
+    pub fn menu_choices(&self, lang: Lang) -> [Choices; 3] {
         let enabled = self.controllable();
         let fresh = enabled && self.settings.as_ref().is_some_and(|s| !s.stale);
         let mut dpi = Choices {
-            label: "DPI",
+            label: lang.menu_dpi(),
             enabled: fresh,
             options: Vec::new(),
             checked: None,
         };
         let mut profile = Choices {
-            label: "Profil",
+            label: lang.menu_profile(),
             enabled,
             options: Vec::new(),
             checked: None,
         };
         let mut polling = Choices {
-            label: "Polling",
+            label: lang.menu_polling(),
             enabled: fresh,
             options: Vec::new(),
             checked: None,
@@ -169,7 +174,7 @@ impl TrayState {
                 .collect();
             dpi.checked = (s.dpi_active < s.dpi_stages.len()).then_some(s.dpi_active);
             profile.options = (0..s.profile_names.len())
-                .map(|p| (profile_label(s, p), Change::Profile(p)))
+                .map(|p| (profile_label(s, p, lang), Change::Profile(p)))
                 .collect();
             profile.checked = Some(s.profile);
             let rates = s.polling_rates();
@@ -202,9 +207,16 @@ pub struct BeastTray {
     /// Pixmaps for `state`, rendered once per state change (the host may
     /// query `IconPixmap` many times).
     icons: Vec<Icon>,
-    /// Signalled when the user picks "Quitter"; the main thread then shuts
+    /// Signalled when the user picks "Quit"; the main thread then shuts
     /// the service down.
     quit: Sender<()>,
+    /// Language of the texts, shared with the notification thread.
+    lang: SharedLang,
+    /// The language setting, as checked in the language submenu.
+    lang_choice: LangChoice,
+    /// Where a language picked in the menu is saved; `None` (no home
+    /// directory, and in tests): not saved.
+    config_path: Option<PathBuf>,
     /// Asks the device worker for a reading on left click, and for the
     /// changes picked in the menu. `None` until the worker runs, and in demo
     /// mode: clicks do nothing.
@@ -218,11 +230,16 @@ pub struct BeastTray {
 }
 
 impl BeastTray {
-    pub fn new(state: TrayState, quit: Sender<()>) -> Self {
+    /// A tray in `lang`, with the language setting on "Auto" and not
+    /// saved.
+    pub fn new(state: TrayState, quit: Sender<()>, lang: SharedLang) -> Self {
         BeastTray {
             icons: render_icons(&state.device),
             state,
             quit,
+            lang,
+            lang_choice: LangChoice::Auto,
+            config_path: None,
             remote: None,
             path: std::env::var_os("PATH").unwrap_or_default(),
             under_systemd: configurator::under_systemd(),
@@ -247,6 +264,23 @@ impl BeastTray {
             eprintln!(
                 "wlmouse-tray : lancement de {} impossible : {e}",
                 program.display()
+            );
+        }
+    }
+
+    /// Switches the interface to `choice` (picked in the menu) at once, and
+    /// saves it. A failed save is logged; the choice still applies until
+    /// the daemon stops.
+    fn set_lang(&mut self, choice: LangChoice) {
+        self.lang_choice = choice;
+        self.lang.set(choice.resolve(Lang::from_env));
+        let Some(path) = &self.config_path else {
+            return;
+        };
+        if let Err(e) = config::save_lang(path, choice) {
+            eprintln!(
+                "wlmouse-tray : enregistrement de la langue dans {} impossible : {e}",
+                path.display()
             );
         }
     }
@@ -327,26 +361,27 @@ impl ksni::Tray for BeastTray {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: self.state.status_line(),
+            title: self.state.status_line(self.lang.get()),
             ..Default::default()
         }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let lang = self.lang.get();
         let mut menu = vec![
             StandardItem {
-                label: self.state.status_line(),
+                label: self.state.status_line(lang),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
         ];
-        menu.extend(self.state.menu_choices().map(submenu));
+        menu.extend(self.state.menu_choices(lang).map(submenu));
         if let Some(program) = configurator::find(&self.path) {
             menu.push(
                 StandardItem {
-                    label: "Ouvrir le configurateur".to_owned(),
+                    label: lang.open_configurator().to_owned(),
                     icon_name: "configure".to_owned(),
                     activate: Box::new(move |tray: &mut Self| tray.open_configurator(&program)),
                     ..Default::default()
@@ -354,10 +389,11 @@ impl ksni::Tray for BeastTray {
                 .into(),
             );
         }
+        menu.push(language_submenu(self.lang_choice, lang));
         menu.push(MenuItem::Separator);
         menu.push(
             StandardItem {
-                label: "Quitter".to_owned(),
+                label: lang.quit().to_owned(),
                 icon_name: "application-exit".to_owned(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.quit.send(());
@@ -401,6 +437,36 @@ fn submenu(choices: Choices) -> MenuItem<BeastTray> {
     .into()
 }
 
+/// The language submenu: "Auto", "English", "Français", with `choice`
+/// checked. Always enabled.
+fn language_submenu(choice: LangChoice, lang: Lang) -> MenuItem<BeastTray> {
+    SubMenu {
+        label: LANGUAGE_MENU.to_owned(),
+        icon_name: "preferences-desktop-locale".to_owned(),
+        submenu: vec![RadioGroup {
+            selected: LangChoice::ALL
+                .iter()
+                .position(|&c| c == choice)
+                .unwrap_or(usize::MAX),
+            select: Box::new(|tray: &mut BeastTray, i: usize| {
+                if let Some(&choice) = LangChoice::ALL.get(i) {
+                    tray.set_lang(choice);
+                }
+            }),
+            options: LangChoice::ALL
+                .iter()
+                .map(|c| RadioItem {
+                    label: c.label(lang).to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into()],
+        ..Default::default()
+    }
+    .into()
+}
+
 /// Owner side of the running tray service. Clones drive the same service.
 #[derive(Clone)]
 pub struct TrayHandle {
@@ -412,10 +478,20 @@ impl TrayHandle {
     /// unavailable. A missing StatusNotifierWatcher is not an error: at login
     /// the daemon may start before Plasma's panel, so ksni waits for the
     /// watcher to appear and registers then (`assume_sni_available`).
-    pub fn spawn(state: TrayState, quit: Sender<()>) -> Result<Self, ksni::Error> {
-        let handle = BeastTray::new(state, quit)
-            .assume_sni_available(true)
-            .spawn()?;
+    ///
+    /// The texts are in `lang`; `lang_choice` is the setting read from
+    /// `config_path`, where a language picked in the menu is saved.
+    pub fn spawn(
+        state: TrayState,
+        quit: Sender<()>,
+        lang: SharedLang,
+        lang_choice: LangChoice,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, ksni::Error> {
+        let mut tray = BeastTray::new(state, quit, lang);
+        tray.lang_choice = lang_choice;
+        tray.config_path = config_path;
+        let handle = tray.assume_sni_available(true).spawn()?;
         Ok(TrayHandle { handle })
     }
 
@@ -445,6 +521,7 @@ impl TrayHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Lang::{En, Fr};
     use ksni::Tray;
     use std::sync::mpsc;
 
@@ -461,20 +538,23 @@ mod tests {
     }
 
     #[test]
-    fn summaries_are_french() {
-        assert_eq!(present(Some(78), false, false).summary(), "78 %");
-        assert_eq!(present(Some(42), true, false).summary(), "42 % — en charge");
+    fn summaries_in_french() {
+        assert_eq!(present(Some(78), false, false).summary(Fr), "78 %");
         assert_eq!(
-            present(Some(42), false, true).summary(),
+            present(Some(42), true, false).summary(Fr),
+            "42 % — en charge"
+        );
+        assert_eq!(
+            present(Some(42), false, true).summary(Fr),
             "en veille (dernier niveau 42 %)"
         );
         assert_eq!(
-            present(None, false, true).summary(),
+            present(None, false, true).summary(Fr),
             "en veille (niveau inconnu)"
         );
-        assert_eq!(TrayState::UNKNOWN.summary(), "niveau inconnu");
+        assert_eq!(TrayState::UNKNOWN.summary(Fr), "niveau inconnu");
         assert_eq!(
-            present(None, true, false).summary(),
+            present(None, true, false).summary(Fr),
             "niveau inconnu — en charge"
         );
         assert_eq!(
@@ -483,17 +563,45 @@ mod tests {
                 settings: None,
                 blocked: None,
             }
-            .summary(),
+            .summary(Fr),
             "souris non détectée"
         );
-        assert_eq!(present(Some(150), false, false).summary(), "100 %");
+        assert_eq!(present(Some(150), false, false).summary(Fr), "100 %");
+    }
+
+    #[test]
+    fn summaries_in_english() {
+        assert_eq!(present(Some(78), false, false).summary(En), "78%");
+        assert_eq!(present(Some(42), true, false).summary(En), "42% — charging");
+        assert_eq!(
+            present(Some(42), false, true).summary(En),
+            "asleep (last level 42%)"
+        );
+        assert_eq!(
+            present(None, true, true).summary(En),
+            "asleep (level unknown) — charging"
+        );
+        assert_eq!(TrayState::UNKNOWN.summary(En), "level unknown");
+        assert_eq!(
+            TrayState {
+                device: IconState::Disconnected,
+                settings: None,
+                blocked: None,
+            }
+            .summary(En),
+            "mouse not detected"
+        );
     }
 
     #[test]
     fn status_line_has_device_name() {
         assert_eq!(
-            present(Some(78), false, false).status_line(),
+            present(Some(78), false, false).status_line(Fr),
             "Beast Max — 78 %"
+        );
+        assert_eq!(
+            present(Some(78), false, false).status_line(En),
+            "Beast Max — 78%"
         );
     }
 
@@ -527,7 +635,7 @@ mod tests {
     #[test]
     fn set_state_rerenders_icons() {
         let (tx, _rx) = mpsc::channel();
-        let mut tray = BeastTray::new(TrayState::UNKNOWN, tx);
+        let mut tray = BeastTray::new(TrayState::UNKNOWN, tx, SharedLang::new(Fr));
         let before = tray.icon_pixmap();
         let low = present(Some(5), false, false);
         tray.set_state(low.clone());
@@ -541,7 +649,7 @@ mod tests {
     fn left_click_asks_for_a_refresh() {
         use crate::device_worker::Command;
         let (tx, _quit) = mpsc::channel();
-        let mut tray = BeastTray::new(TrayState::UNKNOWN, tx);
+        let mut tray = BeastTray::new(TrayState::UNKNOWN, tx, SharedLang::new(Fr));
         const { assert!(!BeastTray::MENU_ON_ACTIVATE) };
         // No worker yet (or demo mode): nothing to do.
         tray.activate(0, 0);
@@ -578,7 +686,7 @@ mod tests {
 
     #[test]
     fn menu_choices_follow_the_settings() {
-        let [dpi, profile, polling] = with(settings()).menu_choices();
+        let [dpi, profile, polling] = with(settings()).menu_choices(Fr);
         assert_eq!(dpi.label, "DPI");
         assert!(dpi.enabled);
         assert_eq!(labels(&dpi), ["400", "800×600", "1600"]);
@@ -602,27 +710,40 @@ mod tests {
     }
 
     #[test]
+    fn menu_choices_in_english() {
+        let [dpi, profile, polling] = with(settings()).menu_choices(En);
+        assert_eq!(dpi.label, "DPI");
+        assert_eq!(profile.label, "Profile");
+        assert_eq!(labels(&profile), ["Profile 1", "Jeu", "Profile 3"]);
+        assert_eq!(polling.label, "Polling rate");
+        assert_eq!(labels(&polling)[0], "125 Hz");
+    }
+
+    #[test]
     fn high_polling_only_on_the_receiver() {
         let mut s = settings();
         s.high_polling = false;
         s.polling_hz = 500;
-        let [_, _, polling] = with(s).menu_choices();
+        let [_, _, polling] = with(s).menu_choices(Fr);
         assert_eq!(labels(&polling), ["125 Hz", "250 Hz", "500 Hz", "1000 Hz"]);
         assert_eq!(polling.checked, Some(2));
         // A rate the link does not offer: nothing checked.
         let mut s = settings();
         s.high_polling = false;
         s.polling_hz = 8000;
-        assert_eq!(with(s).menu_choices()[2].checked, None);
+        assert_eq!(with(s).menu_choices(Fr)[2].checked, None);
     }
 
     #[test]
     fn menu_choices_greyed_when_not_controllable() {
-        let greyed = |state: TrayState| state.menu_choices().iter().all(|c| !c.enabled);
+        let greyed = |state: TrayState| state.menu_choices(Fr).iter().all(|c| !c.enabled);
         // Unknown settings: nothing to show either.
         let unknown = present(Some(78), false, false);
         assert!(greyed(unknown.clone()));
-        assert!(unknown.menu_choices().iter().all(|c| c.options.is_empty()));
+        assert!(unknown
+            .menu_choices(Fr)
+            .iter()
+            .all(|c| c.options.is_empty()));
         // Asleep, gone, app running, lock held elsewhere.
         let mut asleep = with(settings());
         asleep.device = present(Some(78), false, true).device;
@@ -638,7 +759,7 @@ mod tests {
         // Stale (profile change being read): DPI and polling only.
         let mut s = settings();
         s.stale = true;
-        let [dpi, profile, polling] = with(s).menu_choices();
+        let [dpi, profile, polling] = with(s).menu_choices(Fr);
         assert!(!dpi.enabled && !polling.enabled);
         assert!(profile.enabled);
     }
@@ -646,11 +767,11 @@ mod tests {
     #[test]
     fn menu_layout() {
         let (tx, rx) = mpsc::channel();
-        let mut tray = BeastTray::new(with(settings()), tx);
+        let mut tray = BeastTray::new(with(settings()), tx, SharedLang::new(Fr));
         // No `wlmouse-app` in `PATH`: no configurator entry.
         tray.path = OsString::new();
         let menu = tray.menu();
-        assert_eq!(menu.len(), 7);
+        assert_eq!(menu.len(), 8);
         match &menu[0] {
             MenuItem::Standard(item) => {
                 assert_eq!(item.label, "Beast Max — 78 %");
@@ -667,8 +788,9 @@ mod tests {
             })
             .collect();
         assert_eq!(submenus, ["DPI", "Profil", "Polling"]);
-        assert!(matches!(menu[5], MenuItem::Separator));
-        match &menu[6] {
+        assert!(matches!(&menu[5], MenuItem::SubMenu(sub) if sub.label == LANGUAGE_MENU));
+        assert!(matches!(menu[6], MenuItem::Separator));
+        match &menu[7] {
             MenuItem::Standard(item) => {
                 assert_eq!(item.label, "Quitter");
                 (item.activate)(&mut tray);
@@ -695,7 +817,7 @@ mod tests {
         use crate::device_worker::Command;
         let (tx, _quit) = mpsc::channel();
         let state = with(settings());
-        let mut tray = BeastTray::new(state.clone(), tx);
+        let mut tray = BeastTray::new(state.clone(), tx, SharedLang::new(Fr));
         // Demo mode: nothing to ask.
         pick(&mut tray, 2, 0);
         let (remote_tx, remote_rx) = mpsc::channel();
@@ -739,20 +861,21 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let (tx, _quit) = mpsc::channel();
-        let mut tray = BeastTray::new(with(settings()), tx);
+        let mut tray = BeastTray::new(with(settings()), tx, SharedLang::new(Fr));
         tray.path = dir.clone().into_os_string();
         // Started directly whatever runs the tests (no real systemd-run).
         tray.under_systemd = false;
         let (remote_tx, remote_rx) = mpsc::channel();
         tray.remote = Some(Remote::new(remote_tx));
         let menu = tray.menu();
-        assert_eq!(menu.len(), 8);
-        // After the submenus, before the separator and "Quitter".
+        assert_eq!(menu.len(), 9);
+        // After the submenus, before the language, the separator and "Quit".
         let MenuItem::Standard(item) = &menu[5] else {
             panic!("unexpected item: {:?}", menu[5]);
         };
         assert_eq!(item.label, "Ouvrir le configurateur");
-        assert!(matches!(menu[6], MenuItem::Separator));
+        assert!(matches!(&menu[6], MenuItem::SubMenu(sub) if sub.label == LANGUAGE_MENU));
+        assert!(matches!(menu[7], MenuItem::Separator));
         (item.activate)(&mut tray);
         let t0 = std::time::Instant::now();
         while !ran.exists() {
@@ -765,6 +888,90 @@ mod tests {
             remote_rx.recv_timeout(std::time::Duration::from_secs(5)),
             Ok(Command::Refresh(_))
         ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Labels of the language submenu of `tray`'s menu, and the checked
+    /// index.
+    fn language_items(tray: &BeastTray) -> (Vec<String>, usize) {
+        let menu = tray.menu();
+        let sub = menu
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == LANGUAGE_MENU => Some(sub),
+                _ => None,
+            })
+            .expect("no language submenu");
+        let MenuItem::RadioGroup(group) = &sub.submenu[0] else {
+            panic!("not a radio group");
+        };
+        let labels = group.options.iter().map(|o| o.label.clone()).collect();
+        (labels, group.selected)
+    }
+
+    #[test]
+    fn language_submenu_lists_the_choices() {
+        let (tx, _quit) = mpsc::channel();
+        let mut tray = BeastTray::new(TrayState::UNKNOWN, tx, SharedLang::new(Fr));
+        assert_eq!(
+            language_items(&tray),
+            (
+                vec!["Auto (système)".into(), "English".into(), "Français".into()],
+                0
+            )
+        );
+        tray.lang.set(En);
+        tray.lang_choice = LangChoice::Fr;
+        assert_eq!(
+            language_items(&tray),
+            (
+                vec!["Auto (system)".into(), "English".into(), "Français".into()],
+                2
+            )
+        );
+    }
+
+    #[test]
+    fn picking_a_language_switches_and_saves() {
+        let dir =
+            std::env::temp_dir().join(format!("wlmouse-tray-menu-language-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("wlmouse-tray").join("config");
+        let (tx, _quit) = mpsc::channel();
+        let shared = SharedLang::new(Fr);
+        let mut tray = BeastTray::new(with(settings()), tx, shared.clone());
+        tray.config_path = Some(file.clone());
+        tray.path = OsString::new();
+        let quit_label = |tray: &BeastTray| match tray.menu().last() {
+            Some(MenuItem::Standard(item)) => item.label.clone(),
+            other => panic!("unexpected last item: {other:?}"),
+        };
+        assert_eq!(quit_label(&tray), "Quitter");
+
+        let lang_index = tray.menu().len() - 3;
+        pick(&mut tray, lang_index, 1);
+        assert_eq!(tray.lang_choice, LangChoice::En);
+        // Shared with the notifications, rendered at once.
+        assert_eq!(shared.get(), En);
+        assert_eq!(quit_label(&tray), "Quit");
+        assert_eq!(tray.tool_tip().title, "Beast Max — 78%");
+        assert_eq!(language_items(&tray).1, 1);
+        let MenuItem::SubMenu(profile) = &tray.menu()[3] else {
+            panic!("not a submenu");
+        };
+        assert_eq!(profile.label, "Profile");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "lang=en\n");
+
+        pick(&mut tray, lang_index, 2);
+        assert_eq!(shared.get(), Fr);
+        assert_eq!(tray.tool_tip().title, "Beast Max — 78 %");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "lang=fr\n");
+
+        // Auto: whatever the environment says.
+        pick(&mut tray, lang_index, 0);
+        assert_eq!(tray.lang_choice, LangChoice::Auto);
+        assert_eq!(shared.get(), Lang::from_env());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "lang=auto\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
