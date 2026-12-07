@@ -3,6 +3,7 @@
 mod config;
 mod device_worker;
 mod events;
+#[allow(dead_code)] // wired into the tray in a later round
 mod icon;
 mod notify;
 mod tray;
