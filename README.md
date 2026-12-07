@@ -9,13 +9,12 @@ dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 - Des notifications de bureau préviennent quand la batterie descend à 20 %
   puis à 10 % ; elles se réarment au-dessus de 25 %.
 - Un clic gauche sur l'icône relit la batterie sans attendre ; le clic droit
-  ouvre le menu.
+  ouvre le menu, qui permet de changer l'étage de DPI, le profil et la
+  fréquence d'interrogation (polling), et de lancer le configurateur
+  officiel s'il est installé.
 - Le démon suit la souris branchée par câble ou par le récepteur sans fil, et
   bascule tout seul de l'un à l'autre.
 - Un service systemd utilisateur le lance avec la session graphique.
-
-**Prochaine version :** un menu pour changer l'étage de DPI, le profil et la
-fréquence d'interrogation, et une entrée « Ouvrir le configurateur ».
 
 ## Crédits
 
@@ -113,11 +112,12 @@ n'a pas d'interface de notifications), jamais plus d'une fois toutes les
 5 secondes.
 
 Un clic gauche sur l'icône demande une lecture tout de suite ; le clic droit
-ouvre le menu. Pas de notification ni de message : l'icône se met à jour
-avec le résultat. La lecture suit les mêmes règles que les autres : si la
-précédente date de moins de 5 secondes, si `wlmouse-app` tourne ou si le
-verrou ci-dessous est pris, elle attend que la voie soit libre (vérifié
-chaque seconde) puis part d'elle-même. Plusieurs clics rapprochés ne donnent
+ouvre le menu (voir « Menu » ci-dessous). Pas de notification ni de
+message : l'icône se met à jour avec le résultat. La lecture suit presque
+les mêmes règles que les autres : si la précédente commande date de moins
+d'une seconde, si `wlmouse-app` tourne ou si le verrou ci-dessous est pris,
+elle attend que la voie soit libre (vérifié chaque seconde) puis part
+d'elle-même. Plusieurs clics rapprochés ne donnent
 qu'une lecture ; une souris en veille répond « en veille », sans nouvel
 essai. Souris non détectée, le clic relance simplement la recherche.
 
@@ -138,6 +138,50 @@ Pour voir les notifications brutes et les lectures sur la sortie d'erreur :
 ```sh
 WLMOUSE_TRAY_DEBUG=1 cargo run --release
 ```
+
+### Menu
+
+Le clic droit ouvre le menu : l'état de la batterie, puis trois
+sous-menus, puis « Ouvrir le configurateur » (si disponible) et
+« Quitter ».
+
+- **DPI** : les étages de DPI du profil actif, tels que réglés dans la
+  souris (« 800 », ou « 800×600 » si X et Y diffèrent) ; l'étage actif est
+  coché. Choisir un étage l'active ; la table elle-même n'est jamais
+  modifiée. Un appui sur le bouton DPI de la souris est suivi aussitôt.
+- **Profil** : les trois profils de la souris. Les noms d'usine ne sont pas
+  lisibles, ils s'affichent donc souvent « Profil 1 », « Profil 2 »,
+  « Profil 3 ». Après un changement de profil, ses DPI et son polling sont
+  relus.
+- **Polling** : 125, 250, 500 et 1000 Hz par le câble ; par le récepteur
+  sans fil, 2000, 4000 et 8000 Hz en plus. Les récepteurs 4K et 8K ayant le
+  même identifiant USB, impossible de les distinguer : tous les taux sont
+  proposés, et la souris refuse ceux que son récepteur ne gère pas (le refus
+  est noté dans le journal, le réglage ne bouge pas).
+
+La coche ne bouge qu'une fois le réglage confirmé par la souris : un choix
+refusé ou perdu laisse le menu tel qu'il était. Comme le clic gauche, un
+changement attend au plus une seconde après la commande précédente, et
+deux choix rapprochés dans le même sous-menu n'envoient que le dernier.
+
+Les sous-menus sont grisés tant que les réglages ne sont pas connus, quand
+la souris est en veille ou absente, quand le verrou est pris par un autre
+programme et tant que `wlmouse-app` tourne. Dans ce dernier cas, un
+changement demandé est abandonné (et noté dans le journal) plutôt que
+gardé pour plus tard ; le menu revient environ une seconde après la
+fermeture de l'application, et tous les réglages sont alors relus, puisque
+l'application a pu les modifier.
+
+**Ouvrir le configurateur** n'apparaît que si un exécutable `wlmouse-app`
+se trouve dans le `PATH` du démon (celui de la session). Il le lance
+directement, sans shell ; les sous-menus se grisent pendant qu'il tourne.
+Lancé ainsi depuis le service systemd, il fait partie du service :
+quitter ou redémarrer le démon le ferme aussi.
+
+Limite connue : on ne sait pas encore si la souris garde l'étage de DPI,
+le profil et le polling choisis après un débranchement ou un changement de
+récepteur. Le démon relit tout à chaque nouvelle connexion, le menu
+montre donc toujours ce que la souris annonce.
 
 ### Alertes de batterie faible
 
