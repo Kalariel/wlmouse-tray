@@ -848,7 +848,6 @@ mod tests {
     #[test]
     fn configurator_entry_when_the_app_is_in_path() {
         use crate::device_worker::{Command, APP_PROCESS};
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wlmouse-tray-menu-configurator-{}",
             std::process::id()
@@ -857,8 +856,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ran = dir.join("ran");
         let app = dir.join(APP_PROCESS);
-        std::fs::write(&app, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::configurator::write_executable(
+            &app,
+            &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+        );
 
         let (tx, _quit) = mpsc::channel();
         let mut tray = BeastTray::new(with(settings()), tx, SharedLang::new(Fr));

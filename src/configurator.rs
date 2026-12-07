@@ -259,6 +259,25 @@ fn wait_visible(child: &mut Child, comm: &[u8], timeout: Duration) -> Visible {
     }
 }
 
+/// Writes an executable file at `path` holding `contents`, for the tests.
+///
+/// Written by a child process, never by this one: while this process has
+/// a file open for writing, a child forked meanwhile by another thread
+/// (tests run in parallel, and `Command::spawn` forks) inherits that
+/// descriptor until it execs, and executing the file in that window fails
+/// with "Text file busy" (`ETXTBSY`). The descriptors of a child are not
+/// inherited by the children of this process.
+#[cfg(test)]
+pub(crate) fn write_executable(path: &Path, contents: &str) {
+    let status = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg(contents)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cannot write {}", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,8 +346,7 @@ mod tests {
     }
 
     fn script(path: &Path, body: &str) {
-        fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(path, &format!("#!/bin/sh\n{body}"));
     }
 
     fn wait_for(marker: &Path) {
@@ -430,8 +448,7 @@ mod tests {
         fs::create_dir(&bin).unwrap();
         // Executable, but cannot be started: its interpreter is missing.
         let run = bin.join(SYSTEMD_RUN);
-        fs::write(&run, "#!/nonexistent/interpreter\n").unwrap();
-        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&run, "#!/nonexistent/interpreter\n");
         let marker = root.join("ran");
         let app = root.join("app");
         script(&app, &format!("touch '{}'\n", marker.display()));
