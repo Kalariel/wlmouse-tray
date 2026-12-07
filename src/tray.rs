@@ -209,8 +209,12 @@ pub struct BeastTray {
     /// changes picked in the menu. `None` until the worker runs, and in demo
     /// mode: clicks do nothing.
     remote: Option<Remote>,
-    /// `PATH` at startup, searched for `wlmouse-app` at each menu build.
+    /// `PATH` at startup, searched for `wlmouse-app` at each menu build
+    /// and for `systemd-run` when launching it.
     path: OsString,
+    /// Whether the daemon runs as a systemd service, read at startup: the
+    /// configurator is then launched in a scope of its own.
+    under_systemd: bool,
 }
 
 impl BeastTray {
@@ -221,11 +225,12 @@ impl BeastTray {
             quit,
             remote: None,
             path: std::env::var_os("PATH").unwrap_or_default(),
+            under_systemd: configurator::under_systemd(),
         }
     }
 
     /// Launches the configurator at `program`, then, once the app shows up
-    /// in `/proc` (see [`configurator::launch`]), asks the worker for a
+    /// in `/proc` (see [`configurator::launch_from`]), asks the worker for a
     /// reading: it finds the app running, greys the menu at once, and reads
     /// again (settings included) once the app has quit. The wait runs off
     /// the menu thread.
@@ -236,7 +241,9 @@ impl BeastTray {
                 remote.refresh();
             }
         };
-        if let Err(e) = configurator::launch(program, on_visible) {
+        if let Err(e) =
+            configurator::launch_from(program, self.under_systemd, &self.path, on_visible)
+        {
             eprintln!(
                 "wlmouse-tray : lancement de {} impossible : {e}",
                 program.display()
@@ -734,6 +741,8 @@ mod tests {
         let (tx, _quit) = mpsc::channel();
         let mut tray = BeastTray::new(with(settings()), tx);
         tray.path = dir.clone().into_os_string();
+        // Started directly whatever runs the tests (no real systemd-run).
+        tray.under_systemd = false;
         let (remote_tx, remote_rx) = mpsc::channel();
         tray.remote = Some(Remote::new(remote_tx));
         let menu = tray.menu();
@@ -750,8 +759,12 @@ mod tests {
             assert!(t0.elapsed().as_secs() < 5, "configurator never ran");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        // The worker is asked to look at once (and grey the menu).
-        assert!(matches!(remote_rx.try_recv(), Ok(Command::Refresh(_))));
+        // The worker is asked to look (and grey the menu), from the waiting
+        // thread once the app has shown up or exited.
+        assert!(matches!(
+            remote_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Command::Refresh(_))
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

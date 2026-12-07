@@ -58,6 +58,11 @@ pub fn find(path: &OsStr) -> Option<PathBuf> {
 /// daemon runs as a service.
 const SYSTEMD_ENV: &str = "INVOCATION_ID";
 
+/// Whether the daemon runs as a systemd service (`INVOCATION_ID` set).
+pub fn under_systemd() -> bool {
+    std::env::var_os(SYSTEMD_ENV).is_some_and(|v| !v.is_empty())
+}
+
 /// Starts a command in a transient scope of the user's service manager.
 const SYSTEMD_RUN: &str = "systemd-run";
 
@@ -103,18 +108,11 @@ const VISIBLE_POLL: Duration = Duration::from_millis(20);
 /// for the app: through `systemd-run`, `spawn` returns before the app has
 /// been exec'd. It calls it anyway if the process exits first or after
 /// [`VISIBLE_TIMEOUT`].
-pub fn launch(program: &Path, on_visible: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    let under_systemd = std::env::var_os(SYSTEMD_ENV).is_some_and(|v| !v.is_empty());
-    launch_from(
-        program,
-        under_systemd,
-        &std::env::var_os("PATH").unwrap_or_default(),
-        on_visible,
-    )
-}
-
-/// [`launch`], `under_systemd` or not, looking `systemd-run` up in `path`.
-fn launch_from(
+///
+/// `under_systemd` comes from [`under_systemd`] and `path` is the
+/// daemon's `PATH`, searched for `systemd-run`: both are parameters so the
+/// tests do not depend on how they are run.
+pub fn launch_from(
     program: &Path,
     under_systemd: bool,
     path: &OsStr,
@@ -176,7 +174,8 @@ fn reap(
 ) -> io::Result<()> {
     let app = PathBuf::from(&argv[argv.len() - 1]);
     let starter = (argv.len() > 1).then(|| argv[0].to_string_lossy().into_owned());
-    thread::Builder::new()
+    let app_name = app.display().to_string();
+    let spawned = thread::Builder::new()
         .name("configurator-wait".to_owned())
         .spawn(move || {
             let seen = wait_visible(&mut child, &comm_of(&app), VISIBLE_TIMEOUT);
@@ -195,7 +194,15 @@ fn reap(
                 Ok(_) => {}
                 Err(e) => eprintln!("wlmouse-tray : attente de {} : {e}", app.display()),
             }
-        })?;
+        });
+    if let Err(e) = spawned {
+        // The app runs anyway: only its reaping and the refresh are lost.
+        eprintln!(
+            "wlmouse-tray : thread d'attente de {app_name} impossible ({e}) : l'application \
+             tourne mais ne sera pas récupérée à sa sortie et le menu ne sera \
+             pas rafraîchi"
+        );
+    }
     Ok(())
 }
 
