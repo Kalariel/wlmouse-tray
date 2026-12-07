@@ -1,7 +1,6 @@
 //! wlmouse-tray: battery level of a WLMOUSE Beast Max mouse in the system tray.
 
 mod command_lock;
-mod config;
 mod demo;
 mod device_worker;
 mod events;
@@ -14,6 +13,7 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
 use device_worker::{RealMouse, SimulatedMouse, Timing, Worker};
+use notify::{AlertingSink, Notifier};
 use tray::{TrayHandle, TrayState};
 
 const USAGE: &str = "\
@@ -84,22 +84,36 @@ fn main() -> ExitCode {
         }
     };
 
+    // Low-battery notifications follow the worker's states (real or
+    // simulated mouse); the demo only drives the icon.
+    let notifier = match mode {
+        Mode::Demo => None,
+        _ => match Notifier::spawn() {
+            Ok(notifier) => Some(notifier),
+            Err(e) => {
+                eprintln!("wlmouse-tray : impossible de lancer les notifications : {e}");
+                tray.shutdown();
+                return ExitCode::FAILURE;
+            }
+        },
+    };
     let mut sim = None;
-    let worker = match mode {
-        Mode::Simulado => {
+    let worker = match (mode, &notifier) {
+        (Mode::Simulado, Some(notifier)) => {
             let mouse = SimulatedMouse::with_events();
             demo::apply(&demo::SIM_SCENARIO[0], &mouse);
-            let worker = Worker::spawn(mouse.clone(), tray.clone(), initial, demo::SIM_TIMING);
+            let sink = AlertingSink::new(tray.clone(), notifier);
+            let worker = Worker::spawn(mouse.clone(), sink, initial, demo::SIM_TIMING);
             sim = Some(mouse);
             Some(worker)
         }
-        Mode::Real => Some(Worker::spawn(
+        (Mode::Real, Some(notifier)) => Some(Worker::spawn(
             RealMouse::default(),
-            tray.clone(),
+            AlertingSink::new(tray.clone(), notifier),
             initial,
             Timing::DEFAULT,
         )),
-        Mode::Demo => None,
+        _ => None,
     };
     let worker = match worker.transpose() {
         Ok(worker) => worker,

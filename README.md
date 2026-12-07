@@ -5,9 +5,9 @@ dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 L'icône affiche directement le pourcentage, colorée selon le niveau,
 entourée d'un cadre doré pendant la charge, avec un « zz » quand la souris est en veille.
 
-**État : en développement.** L'icône de notification et le suivi de la
-batterie de la vraie souris fonctionnent ; la configuration et les
-notifications de batterie faible sont à venir.
+**État : en développement.** L'icône de notification, le suivi de la
+batterie de la vraie souris et les alertes de batterie faible fonctionnent ;
+il n'y a pas encore de fichier de configuration.
 
 ## Crédits
 
@@ -52,6 +52,17 @@ Pour voir les notifications brutes et les lectures sur la sortie d'erreur :
 ```sh
 WLMOUSE_TRAY_DEBUG=1 cargo run --release
 ```
+
+### Alertes de batterie faible
+
+Une notification de bureau prévient quand la batterie descend à 20 %
+(« Pense à la brancher. »), puis une seconde, critique, à 10 %. Chacune ne
+s'affiche qu'une fois ; elles se réarment quand le niveau repasse au-dessus
+de 25 % ou que la souris se met en charge, pour éviter d'en recevoir une à
+chaque petite variation autour du seuil. Aucune alerte pendant la charge ;
+une souris en veille compte avec son dernier niveau connu. Si le démon
+démarre déjà sous un seuil, l'alerte correspondante s'affiche une fois.
+Les seuils sont fixes pour l'instant.
 
 Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
 par l'utilisateur (règle udev, par exemple via le groupe `users`).
