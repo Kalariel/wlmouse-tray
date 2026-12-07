@@ -19,7 +19,8 @@ const USAGE: &str = "\
 Usage : wlmouse-tray [--demo | --simulado]
 
 Sans option, suit la vraie souris : écoute ses notifications, l'interroge
-au démarrage, au réveil puis après 5 min sans nouvelles. Aucune commande
+au démarrage, au réveil puis après 5 min sans nouvelles. Un clic gauche
+sur l'icône l'interroge dès que possible (clic droit : menu). Aucune commande
 pendant que wlmouse-app tourne ni quand le verrou
 $XDG_RUNTIME_DIR/wlmouse.lock est pris par un autre programme.
 
@@ -122,6 +123,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Left click → reading. A stopped tray is noticed by `wait_for_quit`.
+    if let Some(worker) = &worker {
+        tray.set_refresher(worker.refresher());
+    }
 
     let mut step = 0;
     let mut tick = || match mode {

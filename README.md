@@ -8,6 +8,8 @@ dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
   souris est en veille.
 - Des notifications de bureau préviennent quand la batterie descend à 20 %
   puis à 10 % ; elles se réarment au-dessus de 25 %.
+- Un clic gauche sur l'icône relit la batterie sans attendre ; le clic droit
+  ouvre le menu.
 - Le démon suit la souris branchée par câble ou par le récepteur sans fil, et
   bascule tout seul de l'un à l'autre.
 - Un service systemd utilisateur le lance avec la session graphique.
@@ -109,6 +111,15 @@ autres programmes, et ne l'interroge qu'au démarrage, au réveil, et après
 5 minutes sans nouvelle de la batterie (toutes les 30 secondes si la souris
 n'a pas d'interface de notifications), jamais plus d'une fois toutes les
 5 secondes.
+
+Un clic gauche sur l'icône demande une lecture tout de suite ; le clic droit
+ouvre le menu. Pas de notification ni de message : l'icône se met à jour
+avec le résultat. La lecture suit les mêmes règles que les autres : si la
+précédente date de moins de 5 secondes, si `wlmouse-app` tourne ou si le
+verrou ci-dessous est pris, elle attend que la voie soit libre (vérifié
+chaque seconde) puis part d'elle-même. Plusieurs clics rapprochés ne donnent
+qu'une lecture ; une souris en veille répond « en veille », sans nouvel
+essai. Souris non détectée, le clic relance simplement la recherche.
 
 Avant chaque commande, il prend sans attendre un verrou exclusif
 (`flock`) sur `$XDG_RUNTIME_DIR/wlmouse.lock` (à défaut

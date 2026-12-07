@@ -4,7 +4,8 @@
 //! icon pixmaps rendered from it. [`TrayHandle`] is what the rest of the
 //! program keeps: [`TrayHandle::set_state`] pushes a new state (from the demo
 //! loop or the device worker) and ksni signals the changed properties to the
-//! tray host.
+//! tray host. A left click on the icon asks the device worker for a battery
+//! reading ([`TrayHandle::set_refresher`]); a right click opens the menu.
 
 use std::sync::mpsc::Sender;
 
@@ -12,6 +13,7 @@ use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Icon, Status, ToolTip};
 
+use crate::device_worker::Refresher;
 use crate::icon::{self, IconState};
 use crate::vendor_events::MouseInfo;
 
@@ -98,6 +100,9 @@ pub struct BeastTray {
     /// Signalled when the user picks "Quitter"; the main thread then shuts
     /// the service down.
     quit: Sender<()>,
+    /// Asks the device worker for a reading on left click. `None` until the
+    /// worker runs, and in demo mode: the click does nothing.
+    refresh: Option<Refresher>,
 }
 
 impl BeastTray {
@@ -106,6 +111,7 @@ impl BeastTray {
             state,
             icons: render_icons(&state.device),
             quit,
+            refresh: None,
         }
     }
 
@@ -134,8 +140,9 @@ pub fn render_icons(state: &IconState) -> Vec<Icon> {
 }
 
 impl ksni::Tray for BeastTray {
-    // Left click opens the menu: there is no window to show (yet).
-    const MENU_ON_ACTIVATE: bool = true;
+    // Left click refreshes the battery (`activate`); the menu stays on the
+    // right click.
+    const MENU_ON_ACTIVATE: bool = false;
 
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").to_owned()
@@ -165,6 +172,13 @@ impl ksni::Tray for BeastTray {
     // the percentage.
     fn attention_icon_pixmap(&self) -> Vec<Icon> {
         self.icons.clone()
+    }
+
+    // No feedback of its own: the icon shows the reading when it comes.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        if let Some(refresh) = &self.refresh {
+            refresh.refresh();
+        }
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -221,6 +235,14 @@ impl TrayHandle {
     pub fn set_state(&self, state: TrayState) -> bool {
         self.handle
             .update(|tray: &mut BeastTray| tray.set_state(state))
+            .is_some()
+    }
+
+    /// Makes a left click on the icon ask `refresher` for a reading.
+    /// Returns `false` if the tray service has stopped.
+    pub fn set_refresher(&self, refresher: Refresher) -> bool {
+        self.handle
+            .update(|tray: &mut BeastTray| tray.refresh = Some(refresher))
             .is_some()
     }
 
@@ -320,6 +342,21 @@ mod tests {
         assert_ne!(tray.icon_pixmap()[0].data, before[0].data);
         assert_eq!(tray.status(), Status::NeedsAttention);
         assert_eq!(tray.tool_tip().title, "Beast Max — 5 %");
+    }
+
+    #[test]
+    fn left_click_asks_for_a_refresh() {
+        use crate::device_worker::Command;
+        let (tx, _quit) = mpsc::channel();
+        let mut tray = BeastTray::new(TrayState::UNKNOWN, tx);
+        const { assert!(!BeastTray::MENU_ON_ACTIVATE) };
+        // No worker yet (or demo mode): nothing to do.
+        tray.activate(0, 0);
+        let (refresh_tx, refresh_rx) = mpsc::channel();
+        tray.refresh = Some(Refresher::new(refresh_tx));
+        tray.activate(0, 0);
+        assert!(matches!(refresh_rx.try_recv(), Ok(Command::Refresh(_))));
+        assert!(refresh_rx.try_recv().is_err());
     }
 
     #[test]

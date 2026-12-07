@@ -13,7 +13,9 @@
 //!   outcome as a [`Poll`]; [`crate::vendor_events::decode`] turns an event
 //!   report into the same [`Poll`] terms.
 //! - [`next_state`] is the pure transition `(previous state, poll) → state`.
-//! - [`Worker`] runs the loop on its own thread and stops promptly when asked.
+//! - [`Worker`] runs the loop on its own thread and stops promptly when asked;
+//!   a [`Refresher`] asks it for a poll as soon as possible (left click on
+//!   the tray icon).
 //!
 //! # Listening first, polling as a fallback
 //!
@@ -54,6 +56,14 @@
 //! - tries the shared [`CommandLock`] (`$XDG_RUNTIME_DIR/wlmouse.lock`)
 //!   without waiting: if another program holds it, the poll is retried
 //!   after [`Timing::retry`]; otherwise it is held for the command only.
+//!
+//! A refresh asked through a [`Refresher`] goes through the same three
+//! guards: it only brings the next poll forward. If a guard holds it back,
+//! it stays pending and goes out as soon as the guard clears (end of
+//! `min_gap`, `wlmouse-app` closed, lock released; the last two are checked
+//! every [`Timing::retry`] meanwhile). Refreshes asked before the end of
+//! the last command are already answered by it, and pending ones collapse
+//! into a single poll.
 
 use std::fs;
 use std::io;
@@ -618,9 +628,39 @@ impl StateSink for Sender<TrayState> {
     }
 }
 
+/// What the worker thread is asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Return at once (see [`Worker::stop`]).
+    Stop,
+    /// Poll as soon as the guards allow; the instant is when it was asked.
+    Refresh(Instant),
+}
+
+/// Asks a running [`Worker`] for a poll as soon as possible. Cheap to
+/// clone; a stopped worker ignores it.
+#[derive(Clone, Debug)]
+pub struct Refresher {
+    commands: Sender<Command>,
+}
+
+impl Refresher {
+    /// Same channel as a worker's: lets tests see what is sent.
+    #[cfg(test)]
+    pub fn new(commands: Sender<Command>) -> Refresher {
+        Refresher { commands }
+    }
+
+    /// Asks for a battery reading now. Returns at once; repeated calls
+    /// before the poll goes out make a single poll.
+    pub fn refresh(&self) {
+        let _ = self.commands.send(Command::Refresh(Instant::now()));
+    }
+}
+
 /// The running worker thread.
 pub struct Worker {
-    stop: Sender<()>,
+    commands: Sender<Command>,
     thread: JoinHandle<()>,
 }
 
@@ -633,7 +673,7 @@ impl Worker {
         initial: TrayState,
         timing: Timing,
     ) -> io::Result<Worker> {
-        let (stop, stop_rx) = mpsc::channel();
+        let (commands, commands_rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("device-worker".to_owned())
             .spawn(move || {
@@ -642,21 +682,29 @@ impl Worker {
                     sink,
                     state: initial,
                     timing,
-                    stop: stop_rx,
+                    commands: commands_rx,
                     last_error: None,
                     last_poll: None,
+                    refresh_pending: false,
                     lock_warned: false,
                 };
                 run.main();
             })?;
-        Ok(Worker { stop, thread })
+        Ok(Worker { commands, thread })
+    }
+
+    /// A handle asking this worker for a poll (left click on the icon).
+    pub fn refresher(&self) -> Refresher {
+        Refresher {
+            commands: self.commands.clone(),
+        }
     }
 
     /// Asks the worker to stop and waits for it. Takes at most one
     /// [`STOP_SLICE`] while listening, or the end of a poll in progress (at
     /// most ~0.5 s, the "asleep" timeout of `wlmouse-core`).
     pub fn stop(self) {
-        let _ = self.stop.send(());
+        let _ = self.commands.send(Command::Stop);
         if self.thread.join().is_err() {
             eprintln!("wlmouse-tray : le fil de lecture de la souris a paniqué");
         }
@@ -665,11 +713,23 @@ impl Worker {
 
 /// Why a loop iteration ends.
 enum Flow {
-    /// Stop requested, Worker dropped, or the sink is gone.
+    /// Stop requested, Worker and its Refreshers dropped, or the sink is
+    /// gone.
     Quit,
     /// Go on. Returned by a session: discovery no longer picks its device,
     /// start over.
     Continue,
+}
+
+/// How a wait on the command channel ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    /// Nothing new.
+    Idle,
+    /// A refresh was asked: poll as soon as the guards allow.
+    Refresh,
+    /// Stop requested, or every sender dropped.
+    Stop,
 }
 
 /// State of the worker thread.
@@ -678,13 +738,15 @@ struct Run<C, S> {
     sink: S,
     state: TrayState,
     timing: Timing,
-    stop: mpsc::Receiver<()>,
+    commands: mpsc::Receiver<Command>,
     /// Last error printed, to report each distinct failure once.
     last_error: Option<String>,
     /// End of the last command sent, for [`Timing::min_gap`].
     last_poll: Option<Instant>,
     /// Whether the lock file failing to open was reported already.
     lock_warned: bool,
+    /// A refresh was asked and no command went out since.
+    refresh_pending: bool,
 }
 
 impl<C: Connector, S: StateSink> Run<C, S> {
@@ -694,8 +756,14 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 Some(found) => self.session(&found),
                 None => {
                     // Not found: the only case retried every second.
+                    // A refresh only brings the next attempt forward (one
+                    // sysfs scan per click); it stays pending for the poll
+                    // at the start of the next session.
                     match self.apply(&Poll::Absent) {
-                        Flow::Continue => self.sleep(self.timing.retry),
+                        Flow::Continue => match self.sleep(self.timing.retry) {
+                            Wake::Stop => Flow::Quit,
+                            Wake::Idle | Wake::Refresh => Flow::Continue,
+                        },
                         Flow::Quit => Flow::Quit,
                     }
                 }
@@ -735,16 +803,56 @@ impl<C: Connector, S: StateSink> Run<C, S> {
         }
     }
 
-    /// Waits `wait`, or less if asked to stop.
-    fn sleep(&self, wait: Duration) -> Flow {
-        match self.stop.recv_timeout(wait) {
-            Err(RecvTimeoutError::Timeout) => Flow::Continue,
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => Flow::Quit,
+    /// Waits `wait`, or less if asked to stop or to refresh.
+    fn sleep(&mut self, wait: Duration) -> Wake {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wake = match self.commands.recv_timeout(left) {
+                Ok(command) => self.take(command),
+                Err(RecvTimeoutError::Timeout) => return Wake::Idle,
+                Err(RecvTimeoutError::Disconnected) => Wake::Stop,
+            };
+            if wake != Wake::Idle {
+                return wake;
+            }
         }
     }
 
-    fn stop_requested(&self) -> bool {
-        !matches!(self.stop.try_recv(), Err(TryRecvError::Empty))
+    /// Takes every command already sent, without waiting. A stop wins.
+    fn commands(&mut self) -> Wake {
+        let mut wake = Wake::Idle;
+        loop {
+            match self.commands.try_recv() {
+                Ok(command) => match self.take(command) {
+                    Wake::Stop => return Wake::Stop,
+                    Wake::Refresh => wake = Wake::Refresh,
+                    Wake::Idle => {}
+                },
+                Err(TryRecvError::Empty) => return wake,
+                Err(TryRecvError::Disconnected) => return Wake::Stop,
+            }
+        }
+    }
+
+    /// Folds one command in. A refresh asked before the end of the last
+    /// command is answered by it already (double click, click during a
+    /// poll): `Idle`.
+    fn take(&mut self, command: Command) -> Wake {
+        match command {
+            Command::Stop => Wake::Stop,
+            Command::Refresh(at) => {
+                if self.last_poll.is_some_and(|end| at <= end) {
+                    debug!("actualisation demandée pendant la dernière lecture : ignorée");
+                    return Wake::Idle;
+                }
+                if !self.refresh_pending {
+                    debug!("actualisation demandée");
+                    self.refresh_pending = true;
+                }
+                Wake::Refresh
+            }
+        }
     }
 
     /// Follows `found` until discovery picks something else.
@@ -781,13 +889,21 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                         debug!("{APP_PROCESS} en cours : pas de commande, écoute seule");
                         busy_reported = true;
                     }
-                    next_poll = now + self.timing.poll;
+                    // A pending refresh goes out as soon as the app quits.
+                    next_poll = now
+                        + if self.refresh_pending {
+                            self.timing.retry
+                        } else {
+                            self.timing.poll
+                        };
                 } else if let Some(guard) = self.take_lock() {
                     busy_reported = false;
                     lock_busy_reported = false;
                     let poll = poll_at(&mut self.connector, found);
                     drop(guard);
                     self.last_poll = Some(Instant::now());
+                    // Answered (asleep included) or not: no retry for it.
+                    self.refresh_pending = false;
                     debug!("lecture : {poll:?}");
                     let answered = poll.answered();
                     if poll == Poll::Absent {
@@ -841,13 +957,20 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 .min(next_find)
                 .saturating_duration_since(Instant::now());
             let Some(source) = events.as_mut() else {
-                if let Flow::Quit = self.sleep(timeout) {
-                    return Flow::Quit;
+                match self.sleep(timeout) {
+                    Wake::Stop => return Flow::Quit,
+                    Wake::Refresh => next_poll = Instant::now(),
+                    Wake::Idle => {}
                 }
                 continue;
             };
-            if self.stop_requested() {
-                return Flow::Quit;
+            match self.commands() {
+                Wake::Stop => return Flow::Quit,
+                Wake::Refresh => {
+                    next_poll = Instant::now();
+                    continue;
+                }
+                Wake::Idle => {}
             }
             match source.read(timeout.min(STOP_SLICE), &mut buf) {
                 Ok(None) => {}
@@ -858,7 +981,10 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     let Some(event) = event else { continue };
                     let now = Instant::now();
                     match event {
-                        Event::Battery { .. } => next_poll = now + self.timing.fallback,
+                        // A pending refresh still goes out.
+                        Event::Battery { .. } if !self.refresh_pending => {
+                            next_poll = now + self.timing.fallback;
+                        }
                         // Refresh only what the wake-up leaves unknown: a
                         // link event while awake with a level changes nothing.
                         Event::Link { awake: true } if level_stale(&self.state) => {
@@ -1638,5 +1764,230 @@ mod tests {
         assert!(rx.try_recv().is_err());
         worker.stop();
         fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    /// Waits until `opens` reaches `n`, failing the test after 5 s.
+    fn wait_opens(opens: &std::sync::atomic::AtomicUsize, n: usize) {
+        let t0 = Instant::now();
+        while opens.load(Ordering::SeqCst) < n {
+            assert!(t0.elapsed() < Duration::from_secs(5), "no poll #{n}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn refresh_polls_at_once() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("refresh");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        // Polls only at session start: the second one is the refresh.
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        sim.set_battery(60, true, false);
+        let t0 = Instant::now();
+        worker.refresher().refresh();
+        assert_eq!(recv(&rx), present(Some(60), true, false));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn refresh_waits_for_min_gap() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("refresh-gap");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            min_gap: Duration::from_millis(500),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        let t0 = Instant::now();
+        sim.set_battery(60, false, false);
+        worker.refresher().refresh();
+        // Too soon after the first poll: deferred...
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "min_gap bypassed");
+        // ...not dropped.
+        assert_eq!(recv(&rx), present(Some(60), false, false));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(400),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn refresh_waits_for_the_app_to_quit() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("refresh-app");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            retry: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        sim.set_busy(true);
+        sim.set_battery(60, false, false);
+        worker.refresher().refresh();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "command while the app runs"
+        );
+        assert!(rx.try_recv().is_err());
+        // The app quits: the pending refresh goes out within `retry`, not
+        // after `poll` (1 h).
+        let t0 = Instant::now();
+        sim.set_busy(false);
+        assert_eq!(recv(&rx), present(Some(60), false, false));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn refresh_waits_for_the_lock() {
+        let (dir, lock) = temp_lock("refresh-lock");
+        let sim = sim_events();
+        let probe = Probe::new(&sim, &lock);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        let held = lock.try_acquire().unwrap().expect("free lock");
+        sim.set_battery(60, false, false);
+        worker.refresher().refresh();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "command under a held lock");
+        drop(held);
+        assert_eq!(recv(&rx), present(Some(60), false, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refreshes_collapse_into_one_poll() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("refresh-many");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            min_gap: Duration::from_millis(200),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        sim.set_battery(60, false, false);
+        let refresher = worker.refresher();
+        for _ in 0..5 {
+            refresher.refresh();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(recv(&rx), present(Some(60), false, false));
+        // Well past another `min_gap`: still a single poll.
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn refresh_of_a_sleeping_mouse_polls_once() {
+        let sim = sim_events();
+        sim.set_battery(82, false, true);
+        let lock_dir = temp_lock("refresh-asleep");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            poll: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(None, false, true));
+        worker.refresher().refresh();
+        wait_opens(&opens, 2);
+        // "Asleep" is the answer: no retry for that click.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(rx.try_recv().is_err());
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn refresh_wakes_the_worker_between_polls() {
+        // Without event interface: the worker waits in `sleep`.
+        let sim = sim();
+        let lock_dir = temp_lock("refresh-sleep");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        sim.set_battery(60, false, false);
+        worker.refresher().refresh();
+        assert_eq!(recv(&rx), present(Some(60), false, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        // A refresh is not a stop; a stop still is.
+        let t0 = Instant::now();
+        worker.stop();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn refresh_while_unplugged_retries_discovery() {
+        let sim = sim();
+        sim.set_plugged(false);
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            retry: Duration::from_secs(3600),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), DISCONNECTED);
+        // Still unplugged: one more discovery, nothing changes.
+        worker.refresher().refresh();
+        thread::sleep(Duration::from_millis(50));
+        assert!(rx.try_recv().is_err());
+        // Plugged back: without the click, the next attempt is 1 h away.
+        sim.set_plugged(true);
+        worker.refresher().refresh();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        let t0 = Instant::now();
+        worker.stop();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stop_still_stops_with_a_refresher_alive() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        let refresher = worker.refresher();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        let t0 = Instant::now();
+        worker.stop();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        // The worker is gone: a late click is harmless.
+        refresher.refresh();
     }
 }
