@@ -4,15 +4,25 @@
 //! WLMOUSE_BOARD_DIR=/some/dir cargo test board -- --ignored
 //! ```
 //!
-//! Writes `board_x4_v2.png` (nearest-neighbour ×4, to see the pixels) and
-//! `board_x1_v2.png` (actual size) to `$WLMOUSE_BOARD_DIR`, or `target/boards`.
+//! Writes `board_x4_v3.png` (nearest-neighbour ×4, to see the pixels) and
+//! `board_x1_v3.png` (actual size) to `$WLMOUSE_BOARD_DIR`, or `target/boards`.
+//! It compares charging-frame thicknesses: `F1` / `F2` columns force a 1 or
+//! 2 px frame, the others use [`CHARGING_FRAME`].
 
 use super::*;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
 
-const SIZES: [u32; 4] = [22, 24, 32, 48];
+/// (size, frame) per column, repeated for each background.
+const COLUMNS: [(u32, Option<i32>); 6] = [
+    (22, Some(1)),
+    (24, Some(1)),
+    (22, Some(2)),
+    (24, Some(2)),
+    (32, None),
+    (48, None),
+];
 const BACKGROUNDS: [(&str, Rgba); 2] = [
     ("DARK", [0x2A, 0x2E, 0x32, 0xFF]),
     ("LIGHT", [0xEF, 0xF0, 0xF1, 0xFF]),
@@ -28,21 +38,13 @@ fn cases() -> Vec<(String, IconState)> {
         charging,
         asleep,
     };
-    let levels = [5, 15, 42, 78, 100];
-    let mut cases: Vec<(String, IconState)> = levels
+    let mut cases: Vec<(String, IconState)> = [5, 15, 42, 78, 100]
         .iter()
-        .map(|&l| (l.to_string(), p(Some(l), false, false)))
+        .map(|&l| (format!("{l} CHG"), p(Some(l), true, false)))
         .collect();
-    cases.extend(
-        levels
-            .iter()
-            .map(|&l| (format!("{l} CHARGING"), p(Some(l), true, false))),
-    );
     cases.extend([
-        ("42 ASLEEP".to_owned(), p(Some(42), false, true)),
-        ("42 CHG ASLEEP".to_owned(), p(Some(42), true, true)),
-        ("UNKNOWN".to_owned(), p(None, false, false)),
-        ("NO MOUSE".to_owned(), IconState::Disconnected),
+        ("42 CHG ZZ".to_owned(), p(Some(42), true, true)),
+        ("42 REF".to_owned(), p(Some(42), false, false)),
     ]);
     cases
 }
@@ -141,44 +143,52 @@ fn blit(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, scale: i32) {
     }
 }
 
+fn column_label(size: u32, frame: Option<i32>) -> String {
+    match frame {
+        Some(f) => format!("{size} F{f}"),
+        None => size.to_string(),
+    }
+}
+
 fn build_board(scale: i32) -> Pixmap {
     let cases = cases();
     let label_h = 5 * LABEL_SCALE;
     let label_col = cases.iter().map(|c| label_width(&c.0)).max().unwrap() + 2 * PAD;
-    let max_icon = *SIZES.iter().max().unwrap() as i32 * scale;
-    let col_w: Vec<i32> = BACKGROUNDS
-        .iter()
-        .flat_map(|_| {
-            SIZES
-                .iter()
-                .map(|&s| (s as i32 * scale).max(label_width("48 LIGHT")) + 2 * PAD)
-        })
-        .collect();
+    let max_icon = COLUMNS.iter().map(|c| c.0).max().unwrap() as i32 * scale;
+    let col_w = |size: u32| (size as i32 * scale).max(label_width("22 F1")) + 2 * PAD;
     let row_h = max_icon.max(label_h) + 2 * PAD;
-    let header_h = label_h + 2 * PAD;
+    // Background name, then column labels.
+    let header_h = 2 * label_h + 3 * PAD;
     let spacing = 4;
+    let group_gap = 4 * spacing;
 
-    let width = label_col + col_w.iter().map(|w| w + spacing).sum::<i32>();
+    let group_w = COLUMNS.iter().map(|c| col_w(c.0) + spacing).sum::<i32>();
+    let width = label_col + BACKGROUNDS.len() as i32 * (group_w + group_gap);
     let height = header_h + cases.len() as i32 * (row_h + spacing);
     let mut board = Pixmap::new(width as u32, height as u32);
     fill_rect(&mut board, 0, 0, width, height, BOARD_BG);
 
     let mut x = label_col;
-    let mut col = 0;
     for (bg_name, bg) in BACKGROUNDS {
-        for size in SIZES {
-            let cw = col_w[col];
-            let header = format!("{size} {bg_name}");
+        draw_label(
+            &mut board,
+            x + (group_w - spacing - label_width(bg_name)) / 2,
+            PAD,
+            bg_name,
+        );
+        for (size, frame) in COLUMNS {
+            let cw = col_w(size);
+            let header = column_label(size, frame);
             draw_label(
                 &mut board,
                 x + (cw - label_width(&header)) / 2,
-                PAD,
+                label_h + 2 * PAD,
                 &header,
             );
             for (row, (_, state)) in cases.iter().enumerate() {
                 let y = header_h + row as i32 * (row_h + spacing);
                 fill_rect(&mut board, x, y, cw, row_h, bg);
-                let icon = render(state, size);
+                let icon = render_with_frame(state, size, frame.unwrap_or(CHARGING_FRAME));
                 let side = size as i32 * scale;
                 blit(
                     &mut board,
@@ -189,8 +199,8 @@ fn build_board(scale: i32) -> Pixmap {
                 );
             }
             x += cw + spacing;
-            col += 1;
         }
+        x += group_gap;
     }
     for (row, (name, _)) in cases.iter().enumerate() {
         let y = header_h + row as i32 * (row_h + spacing);
@@ -218,7 +228,7 @@ fn board() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/boards"));
     std::fs::create_dir_all(&dir).unwrap();
     for scale in [4, 1] {
-        let path = dir.join(format!("board_x{scale}_v2.png"));
+        let path = dir.join(format!("board_x{scale}_v3.png"));
         save_png(&build_board(scale), &path);
         println!("wrote {}", path.display());
     }
