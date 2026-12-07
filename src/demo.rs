@@ -20,6 +20,7 @@ const fn present(level: Option<u8>, charging: bool, asleep: bool) -> TrayState {
             asleep,
         },
         settings: None,
+        blocked: None,
     }
 }
 
@@ -34,6 +35,7 @@ pub const STATES: [TrayState; 8] = [
     TrayState {
         device: IconState::Disconnected,
         settings: None,
+        blocked: None,
     },
     TrayState::UNKNOWN,
 ];
@@ -77,6 +79,7 @@ pub const SIM_TIMING: Timing = Timing {
     rediscover: Duration::from_secs(1),
     wake: Duration::from_millis(300),
     min_gap: Duration::from_secs(1),
+    action_gap: Duration::from_secs(1),
 };
 
 /// Applies `step` to the simulated mouse and notifies it as the real mouse

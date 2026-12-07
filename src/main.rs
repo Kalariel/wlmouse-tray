@@ -21,7 +21,8 @@ Usage : wlmouse-tray [--demo | --simulado]
 
 Sans option, suit la vraie souris : écoute ses notifications, l'interroge
 au démarrage, au réveil puis après 5 min sans nouvelles. Un clic gauche
-sur l'icône l'interroge dès que possible (clic droit : menu). Aucune commande
+sur l'icône l'interroge dès que possible ; le clic droit ouvre le menu (DPI,
+profil, polling). Aucune commande
 pendant que wlmouse-app tourne ni quand le verrou
 $XDG_RUNTIME_DIR/wlmouse.lock est pris par un autre programme.
 
@@ -124,9 +125,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Left click → reading. A stopped tray is noticed by `wait_for_quit`.
+    // Left click → reading, menu → changes. A stopped tray is noticed by
+    // `wait_for_quit`.
     if let Some(worker) = &worker {
-        tray.set_refresher(worker.refresher());
+        tray.set_remote(worker.remote());
     }
 
     let mut step = 0;

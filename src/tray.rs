@@ -5,17 +5,22 @@
 //! program keeps: [`TrayHandle::set_state`] pushes a new state (from the demo
 //! loop or the device worker) and ksni signals the changed properties to the
 //! tray host. A left click on the icon asks the device worker for a battery
-//! reading ([`TrayHandle::set_refresher`]); a right click opens the menu.
+//! reading ([`TrayHandle::set_remote`]); a right click opens the menu, whose
+//! DPI / profile / polling submenus ask the worker for a change.
+//!
+//! The menu always shows the published settings, never what was just
+//! picked: the check moves once the mouse has acknowledged the change and
+//! the worker has published it (the host re-reads the menu after a click).
 
 use std::sync::mpsc::Sender;
 
 use ksni::blocking::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, Status, ToolTip};
 
-use crate::device_worker::Refresher;
+use crate::device_worker::Remote;
 use crate::icon::{self, IconState};
-use crate::mouse_settings::MouseSettings;
+use crate::mouse_settings::{Change, MouseSettings};
 
 /// Name shown as the item title and in the tooltip / menu.
 pub const DEVICE_NAME: &str = "Beast Max";
@@ -32,10 +37,49 @@ pub struct TrayState {
     pub device: IconState,
     /// Profile, DPI and polling settings, as last read from the mouse (and
     /// followed through its DPI notifications). `None` until read, when the
-    /// read failed, and once the mouse is gone. Not shown yet (future menu).
+    /// read failed, and once the mouse is gone.
     pub settings: Option<MouseSettings>,
+    /// Another program owned the command channel at the worker's last
+    /// attempt to send a command; `None` once a command went through.
+    pub blocked: Option<Blocked>,
 }
 
+/// Why no command can be sent to the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// `wlmouse-app` is running.
+    App,
+    /// Another program holds the command lock.
+    Lock,
+}
+
+/// One settings submenu, before it becomes ksni items: a radio group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choices {
+    pub label: &'static str,
+    pub enabled: bool,
+    /// Radio items: label, and the change picking it asks for.
+    pub options: Vec<(String, Change)>,
+    /// Index of the checked item, if any.
+    pub checked: Option<usize>,
+}
+
+/// Menu label of a DPI stage: "800", or "800×600" when X and Y differ.
+pub fn dpi_label((x, y): (u16, u16)) -> String {
+    if x == y {
+        x.to_string()
+    } else {
+        format!("{x}×{y}")
+    }
+}
+
+/// Menu label of profile `p` (0-based): its name, else "Profil N".
+pub fn profile_label(settings: &MouseSettings, p: usize) -> String {
+    match settings.profile_names.get(p).map(|n| n.trim()) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => format!("Profil {}", p + 1),
+    }
+}
 impl TrayState {
     /// Mouse assumed present, level never read.
     pub const UNKNOWN: TrayState = TrayState {
@@ -45,6 +89,7 @@ impl TrayState {
             asleep: false,
         },
         settings: None,
+        blocked: None,
     };
 
     /// Short French description of the state, without the device name
@@ -78,6 +123,62 @@ impl TrayState {
         format!("{DEVICE_NAME} — {}", self.summary())
     }
 
+    /// Whether the settings can be changed now: known, mouse awake, no other
+    /// program on the command channel (as far as the worker knows).
+    pub fn controllable(&self) -> bool {
+        self.settings.is_some()
+            && self.blocked.is_none()
+            && matches!(self.device, IconState::Present { asleep: false, .. })
+    }
+
+    /// The DPI, profile and polling submenus. Greyed out when not
+    /// [`controllable`](Self::controllable); DPI and polling also while
+    /// the settings are stale (a profile change is being read: their
+    /// values belong to the previous profile). The profile submenu then
+    /// already shows the new profile, as notified by the mouse.
+    pub fn menu_choices(&self) -> [Choices; 3] {
+        let enabled = self.controllable();
+        let fresh = enabled && self.settings.as_ref().is_some_and(|s| !s.stale);
+        let mut dpi = Choices {
+            label: "DPI",
+            enabled: fresh,
+            options: Vec::new(),
+            checked: None,
+        };
+        let mut profile = Choices {
+            label: "Profil",
+            enabled,
+            options: Vec::new(),
+            checked: None,
+        };
+        let mut polling = Choices {
+            label: "Polling",
+            enabled: fresh,
+            options: Vec::new(),
+            checked: None,
+        };
+        if let Some(s) = &self.settings {
+            dpi.options = s
+                .dpi_stages
+                .iter()
+                .enumerate()
+                .map(|(i, &xy)| (dpi_label(xy), Change::DpiStage(i)))
+                .collect();
+            dpi.checked = (s.dpi_active < s.dpi_stages.len()).then_some(s.dpi_active);
+            profile.options = (0..s.profile_names.len())
+                .map(|p| (profile_label(s, p), Change::Profile(p)))
+                .collect();
+            profile.checked = Some(s.profile);
+            let rates = s.polling_rates();
+            polling.checked = rates.iter().position(|&hz| hz == s.polling_hz);
+            polling.options = rates
+                .into_iter()
+                .map(|hz| (format!("{hz} Hz"), Change::Polling(hz)))
+                .collect();
+        }
+        [dpi, profile, polling]
+    }
+
     /// True when the battery is low and not charging. Asleep counts too: the
     /// battery does not recharge while the mouse sleeps.
     pub fn needs_attention(&self) -> bool {
@@ -101,9 +202,10 @@ pub struct BeastTray {
     /// Signalled when the user picks "Quitter"; the main thread then shuts
     /// the service down.
     quit: Sender<()>,
-    /// Asks the device worker for a reading on left click. `None` until the
-    /// worker runs, and in demo mode: the click does nothing.
-    refresh: Option<Refresher>,
+    /// Asks the device worker for a reading on left click, and for the
+    /// changes picked in the menu. `None` until the worker runs, and in demo
+    /// mode: clicks do nothing.
+    remote: Option<Remote>,
 }
 
 impl BeastTray {
@@ -112,7 +214,15 @@ impl BeastTray {
             icons: render_icons(&state.device),
             state,
             quit,
-            refresh: None,
+            remote: None,
+        }
+    }
+
+    /// Asks the worker for `change` (picked in the menu). The menu keeps
+    /// showing the published settings until the worker publishes new ones.
+    fn ask(&self, change: Change) {
+        if let Some(remote) = &self.remote {
+            remote.apply(change);
         }
     }
 
@@ -177,8 +287,8 @@ impl ksni::Tray for BeastTray {
 
     // No feedback of its own: the icon shows the reading when it comes.
     fn activate(&mut self, _x: i32, _y: i32) {
-        if let Some(refresh) = &self.refresh {
-            refresh.refresh();
+        if let Some(remote) = &self.remote {
+            remote.refresh();
         }
     }
 
@@ -190,7 +300,7 @@ impl ksni::Tray for BeastTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let mut menu = vec![
             StandardItem {
                 label: self.state.status_line(),
                 enabled: false,
@@ -198,8 +308,11 @@ impl ksni::Tray for BeastTray {
             }
             .into(),
             MenuItem::Separator,
-            // Future items go here: profil, DPI, polling, "Ouvrir le
-            // configurateur" (followed by their own separator).
+        ];
+        menu.extend(self.state.menu_choices().map(submenu));
+        menu.push(MenuItem::Separator);
+        // "Ouvrir le configurateur" goes here (round 3).
+        menu.push(
             StandardItem {
                 label: "Quitter".to_owned(),
                 icon_name: "application-exit".to_owned(),
@@ -209,8 +322,40 @@ impl ksni::Tray for BeastTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        );
+        menu
     }
+}
+
+/// A settings submenu holding one radio group. The checked item is the
+/// published value; picking an item only asks the worker for the change.
+fn submenu(choices: Choices) -> MenuItem<BeastTray> {
+    let (labels, changes): (Vec<String>, Vec<Change>) = choices.options.into_iter().unzip();
+    let enabled = choices.enabled;
+    SubMenu {
+        label: choices.label.to_owned(),
+        enabled,
+        submenu: vec![RadioGroup {
+            // Out of range: nothing checked.
+            selected: choices.checked.unwrap_or(usize::MAX),
+            select: Box::new(move |tray: &mut BeastTray, i: usize| {
+                if let Some(&change) = changes.get(i) {
+                    tray.ask(change);
+                }
+            }),
+            options: labels
+                .into_iter()
+                .map(|label| RadioItem {
+                    label,
+                    enabled,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .into()],
+        ..Default::default()
+    }
+    .into()
 }
 
 /// Owner side of the running tray service. Clones drive the same service.
@@ -239,11 +384,12 @@ impl TrayHandle {
             .is_some()
     }
 
-    /// Makes a left click on the icon ask `refresher` for a reading.
-    /// Returns `false` if the tray service has stopped.
-    pub fn set_refresher(&self, refresher: Refresher) -> bool {
+    /// Makes a left click on the icon ask `remote` for a reading, and the
+    /// menu ask it for changes. Returns `false` if the tray service has
+    /// stopped.
+    pub fn set_remote(&self, remote: Remote) -> bool {
         self.handle
-            .update(|tray: &mut BeastTray| tray.refresh = Some(refresher))
+            .update(|tray: &mut BeastTray| tray.remote = Some(remote))
             .is_some()
     }
 
@@ -267,6 +413,7 @@ mod tests {
                 asleep,
             },
             settings: None,
+            blocked: None,
         }
     }
 
@@ -291,6 +438,7 @@ mod tests {
             TrayState {
                 device: IconState::Disconnected,
                 settings: None,
+                blocked: None,
             }
             .summary(),
             "souris non détectée"
@@ -316,6 +464,7 @@ mod tests {
         assert!(!TrayState {
             device: IconState::Disconnected,
             settings: None,
+            blocked: None,
         }
         .needs_attention());
     }
@@ -353,19 +502,110 @@ mod tests {
         const { assert!(!BeastTray::MENU_ON_ACTIVATE) };
         // No worker yet (or demo mode): nothing to do.
         tray.activate(0, 0);
-        let (refresh_tx, refresh_rx) = mpsc::channel();
-        tray.refresh = Some(Refresher::new(refresh_tx));
+        let (remote_tx, remote_rx) = mpsc::channel();
+        tray.remote = Some(Remote::new(remote_tx));
         tray.activate(0, 0);
-        assert!(matches!(refresh_rx.try_recv(), Ok(Command::Refresh(_))));
-        assert!(refresh_rx.try_recv().is_err());
+        assert!(matches!(remote_rx.try_recv(), Ok(Command::Refresh(_))));
+        assert!(remote_rx.try_recv().is_err());
+    }
+
+    /// Awake at 78 %, on the receiver, with `settings`.
+    fn with(settings: MouseSettings) -> TrayState {
+        TrayState {
+            settings: Some(settings),
+            ..present(Some(78), false, false)
+        }
+    }
+
+    fn settings() -> MouseSettings {
+        MouseSettings {
+            profile: 1,
+            profile_names: [String::new(), "Jeu".to_owned(), " ".to_owned()],
+            dpi_stages: vec![(400, 400), (800, 600), (1600, 1600)],
+            dpi_active: 1,
+            polling_hz: 1000,
+            high_polling: true,
+            stale: false,
+        }
+    }
+
+    fn labels(choices: &Choices) -> Vec<&str> {
+        choices.options.iter().map(|(l, _)| l.as_str()).collect()
     }
 
     #[test]
-    fn menu_is_info_separator_quit() {
+    fn menu_choices_follow_the_settings() {
+        let [dpi, profile, polling] = with(settings()).menu_choices();
+        assert_eq!(dpi.label, "DPI");
+        assert!(dpi.enabled);
+        assert_eq!(labels(&dpi), ["400", "800×600", "1600"]);
+        assert_eq!(dpi.checked, Some(1));
+        assert_eq!(dpi.options[2].1, Change::DpiStage(2));
+
+        assert_eq!(profile.label, "Profil");
+        assert!(profile.enabled);
+        // No name (or blank): "Profil N", 1-based.
+        assert_eq!(labels(&profile), ["Profil 1", "Jeu", "Profil 3"]);
+        assert_eq!(profile.checked, Some(1));
+        assert_eq!(profile.options[0].1, Change::Profile(0));
+
+        assert_eq!(polling.label, "Polling");
+        assert_eq!(
+            labels(&polling),
+            ["125 Hz", "250 Hz", "500 Hz", "1000 Hz", "2000 Hz", "4000 Hz", "8000 Hz"]
+        );
+        assert_eq!(polling.checked, Some(3));
+        assert_eq!(polling.options[6].1, Change::Polling(8000));
+    }
+
+    #[test]
+    fn high_polling_only_on_the_receiver() {
+        let mut s = settings();
+        s.high_polling = false;
+        s.polling_hz = 500;
+        let [_, _, polling] = with(s).menu_choices();
+        assert_eq!(labels(&polling), ["125 Hz", "250 Hz", "500 Hz", "1000 Hz"]);
+        assert_eq!(polling.checked, Some(2));
+        // A rate the link does not offer: nothing checked.
+        let mut s = settings();
+        s.high_polling = false;
+        s.polling_hz = 8000;
+        assert_eq!(with(s).menu_choices()[2].checked, None);
+    }
+
+    #[test]
+    fn menu_choices_greyed_when_not_controllable() {
+        let greyed = |state: TrayState| state.menu_choices().iter().all(|c| !c.enabled);
+        // Unknown settings: nothing to show either.
+        let unknown = present(Some(78), false, false);
+        assert!(greyed(unknown.clone()));
+        assert!(unknown.menu_choices().iter().all(|c| c.options.is_empty()));
+        // Asleep, gone, app running, lock held elsewhere.
+        let mut asleep = with(settings());
+        asleep.device = present(Some(78), false, true).device;
+        assert!(greyed(asleep));
+        let mut gone = with(settings());
+        gone.device = IconState::Disconnected;
+        assert!(greyed(gone));
+        for blocked in [Blocked::App, Blocked::Lock] {
+            let mut state = with(settings());
+            state.blocked = Some(blocked);
+            assert!(greyed(state));
+        }
+        // Stale (profile change being read): DPI and polling only.
+        let mut s = settings();
+        s.stale = true;
+        let [dpi, profile, polling] = with(s).menu_choices();
+        assert!(!dpi.enabled && !polling.enabled);
+        assert!(profile.enabled);
+    }
+
+    #[test]
+    fn menu_layout() {
         let (tx, rx) = mpsc::channel();
-        let mut tray = BeastTray::new(present(Some(78), false, false), tx);
+        let mut tray = BeastTray::new(with(settings()), tx);
         let menu = tray.menu();
-        assert_eq!(menu.len(), 3);
+        assert_eq!(menu.len(), 7);
         match &menu[0] {
             MenuItem::Standard(item) => {
                 assert_eq!(item.label, "Beast Max — 78 %");
@@ -374,7 +614,16 @@ mod tests {
             other => panic!("unexpected first item: {other:?}"),
         }
         assert!(matches!(menu[1], MenuItem::Separator));
-        match &menu[2] {
+        let submenus: Vec<&str> = menu[2..5]
+            .iter()
+            .map(|item| match item {
+                MenuItem::SubMenu(sub) => sub.label.as_str(),
+                other => panic!("not a submenu: {other:?}"),
+            })
+            .collect();
+        assert_eq!(submenus, ["DPI", "Profil", "Polling"]);
+        assert!(matches!(menu[5], MenuItem::Separator));
+        match &menu[6] {
             MenuItem::Standard(item) => {
                 assert_eq!(item.label, "Quitter");
                 (item.activate)(&mut tray);
@@ -382,5 +631,50 @@ mod tests {
             other => panic!("unexpected last item: {other:?}"),
         }
         assert!(rx.try_recv().is_ok());
+    }
+
+    /// The radio group of submenu `index` of `tray`'s menu.
+    fn pick(tray: &mut BeastTray, index: usize, option: usize) {
+        let menu = tray.menu();
+        let MenuItem::SubMenu(sub) = &menu[index] else {
+            panic!("not a submenu");
+        };
+        let MenuItem::RadioGroup(group) = &sub.submenu[0] else {
+            panic!("not a radio group");
+        };
+        (group.select)(tray, option);
+    }
+
+    #[test]
+    fn picking_asks_the_worker_and_keeps_the_check() {
+        use crate::device_worker::Command;
+        let (tx, _quit) = mpsc::channel();
+        let state = with(settings());
+        let mut tray = BeastTray::new(state.clone(), tx);
+        // Demo mode: nothing to ask.
+        pick(&mut tray, 2, 0);
+        let (remote_tx, remote_rx) = mpsc::channel();
+        tray.remote = Some(Remote::new(remote_tx));
+        pick(&mut tray, 2, 0);
+        pick(&mut tray, 3, 2);
+        pick(&mut tray, 4, 6);
+        let sent: Vec<Command> = remote_rx.try_iter().collect();
+        assert_eq!(
+            sent,
+            [
+                Command::Apply(Change::DpiStage(0)),
+                Command::Apply(Change::Profile(2)),
+                Command::Apply(Change::Polling(8000)),
+            ]
+        );
+        // Not optimistic: the state (and so the checks) did not move.
+        assert_eq!(tray.state, state);
+        let MenuItem::SubMenu(sub) = &tray.menu()[2] else {
+            panic!("not a submenu");
+        };
+        let MenuItem::RadioGroup(group) = &sub.submenu[0] else {
+            panic!("not a radio group");
+        };
+        assert_eq!(group.selected, 1);
     }
 }

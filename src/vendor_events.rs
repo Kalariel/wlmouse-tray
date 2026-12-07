@@ -4,7 +4,7 @@
 //!
 //! | byte 1 | meaning            | payload                                  |
 //! |--------|--------------------|------------------------------------------|
-//! | `0x01` | DPI stage (button) | `[2]` = stage, 1-based, then X, Y (BE16) |
+//! | `0x01` | DPI stage (button) | `[2]` = stage, 1-based, `[3..7]` X, Y BE16 |
 //! | `0x02` | active profile     | `[2]` = profile, 1-based (1..=`PERFIS`)  |
 //! | `0x03` | battery            | `[3]` = level %, `[4] == 1` charging     |
 //! | `0x04` | DPI stage          | `[3]` = stage, 1-based                   |
@@ -29,8 +29,9 @@ pub enum Event {
     Link { awake: bool },
     /// Active profile, 1-based as sent.
     Profile(u8),
-    /// Active DPI stage, 1-based as sent.
-    DpiStage(u8),
+    /// Active DPI stage, 1-based as sent, with its (X, Y) when the
+    /// notification carries them (`0x01`, the DPI button).
+    DpiStage { stage: u8, dpi: Option<(u16, u16)> },
     /// Any other notification (a setting changed...), by its code (byte 1).
     Other(u8),
 }
@@ -54,8 +55,18 @@ pub fn decode(report: &[u8]) -> Option<Event> {
         // clamps the profile to 1..=PERFIS; a profile 0 is dropped here
         // rather than guessed as profile 1.
         0x02 if at(2) > 0 => Event::Profile(at(2).min(PERFIS as u8)),
-        0x01 if at(2) > 0 => Event::DpiStage(at(2)),
-        0x04 if at(3) > 0 => Event::DpiStage(at(3)),
+        0x01 if at(2) > 0 => Event::DpiStage {
+            stage: at(2),
+            // A short report does not say: not a (0, 0) stage.
+            dpi: (report.len() >= 7).then(|| {
+                let be16 = |i: usize| u16::from_be_bytes([at(i), at(i + 1)]);
+                (be16(3), be16(5))
+            }),
+        },
+        0x04 if at(3) > 0 => Event::DpiStage {
+            stage: at(3),
+            dpi: None,
+        },
         code => Event::Other(code),
     })
 }
@@ -69,7 +80,7 @@ impl Event {
             Event::Battery { level, charging } => Some(Poll::Battery { level, charging }),
             Event::Link { awake: false } => Some(Poll::Asleep),
             Event::Link { awake: true } => Some(Poll::Woke),
-            Event::Profile(_) | Event::DpiStage(_) | Event::Other(_) => None,
+            Event::Profile(_) | Event::DpiStage { .. } | Event::Other(_) => None,
         }
     }
 }
@@ -141,10 +152,27 @@ mod tests {
             Some(Event::Link { awake: true })
         );
         assert_eq!(decode(&report(&[0x02, 0x03])), Some(Event::Profile(3)));
-        assert_eq!(decode(&report(&[0x01, 0x02])), Some(Event::DpiStage(2)));
+        assert_eq!(
+            decode(&report(&[0x01, 0x02, 0x03, 0x20, 0x02, 0x58])),
+            Some(Event::DpiStage {
+                stage: 2,
+                dpi: Some((800, 600))
+            })
+        );
+        // Too short to carry X and Y.
+        assert_eq!(
+            decode(&[REPORT_ID, 0x01, 0x02, 0x03]),
+            Some(Event::DpiStage {
+                stage: 2,
+                dpi: None
+            })
+        );
         assert_eq!(
             decode(&report(&[0x04, 0x09, 0x05])),
-            Some(Event::DpiStage(5))
+            Some(Event::DpiStage {
+                stage: 5,
+                dpi: None
+            })
         );
         assert_eq!(decode(&report(&[0x22, 0x01])), Some(Event::Other(0x22)));
     }
@@ -189,7 +217,14 @@ mod tests {
         assert_eq!(Event::Link { awake: false }.reading(), Some(Poll::Asleep));
         assert_eq!(Event::Link { awake: true }.reading(), Some(Poll::Woke));
         assert_eq!(Event::Profile(1).reading(), None);
-        assert_eq!(Event::DpiStage(1).reading(), None);
+        assert_eq!(
+            Event::DpiStage {
+                stage: 1,
+                dpi: None
+            }
+            .reading(),
+            None
+        );
         assert_eq!(Event::Other(0x22).reading(), None);
     }
 
