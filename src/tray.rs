@@ -162,7 +162,7 @@ impl TrayState {
                 .dpi_stages
                 .iter()
                 .enumerate()
-                .map(|(i, &xy)| (dpi_label(xy), Change::DpiStage(i)))
+                .map(|(i, &xy)| (dpi_label(xy), Change::DpiStage(i, xy)))
                 .collect();
             dpi.checked = (s.dpi_active < s.dpi_stages.len()).then_some(s.dpi_active);
             profile.options = (0..s.profile_names.len())
@@ -540,7 +540,7 @@ mod tests {
         assert!(dpi.enabled);
         assert_eq!(labels(&dpi), ["400", "800×600", "1600"]);
         assert_eq!(dpi.checked, Some(1));
-        assert_eq!(dpi.options[2].1, Change::DpiStage(2));
+        assert_eq!(dpi.options[2].1, Change::DpiStage(2, (1600, 1600)));
 
         assert_eq!(profile.label, "Profil");
         assert!(profile.enabled);
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(
             sent,
             [
-                Command::Apply(Change::DpiStage(0)),
+                Command::Apply(Change::DpiStage(0, (400, 400))),
                 Command::Apply(Change::Profile(2)),
                 Command::Apply(Change::Polling(8000)),
             ]

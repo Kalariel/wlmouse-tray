@@ -97,9 +97,10 @@ pub fn read(
 /// One setting to change, as picked in the tray menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Active DPI stage of the active profile, 0-based index into
-    /// [`MouseSettings::dpi_stages`].
-    DpiStage(usize),
+    /// Active DPI stage of the active profile: 0-based index into
+    /// [`MouseSettings::dpi_stages`], and its (X, Y) when it was picked. A
+    /// table changed meanwhile (another program) no longer fits.
+    DpiStage(usize, (u16, u16)),
     /// Active profile, 0-based.
     Profile(usize),
     /// Polling rate of the active profile, in Hz.
@@ -114,11 +115,12 @@ impl Change {
     }
 
     /// Whether `self` can be applied to `settings`: a stage of the known
-    /// table, an existing profile, a rate offered on this link, and not a
-    /// DPI stage or rate while the table belongs to another profile.
+    /// table with the value it was picked with, an existing profile, a rate
+    /// offered on this link, and not a DPI stage or rate while the table
+    /// belongs to another profile.
     pub fn fits(&self, settings: &MouseSettings) -> bool {
         match *self {
-            Change::DpiStage(i) => !settings.stale && i < settings.dpi_stages.len(),
+            Change::DpiStage(i, dpi) => !settings.stale && settings.dpi_stages.get(i) == Some(&dpi),
             Change::Profile(p) => p < PERFIS,
             Change::Polling(hz) => !settings.stale && settings.polling_rates().contains(&hz),
         }
@@ -127,7 +129,7 @@ impl Change {
     /// Whether `settings` already say what `self` would set.
     pub fn is_set(&self, settings: &MouseSettings) -> bool {
         match *self {
-            Change::DpiStage(i) => !settings.stale && settings.dpi_active == i,
+            Change::DpiStage(i, _) => !settings.stale && settings.dpi_active == i,
             Change::Profile(p) => settings.profile == p,
             Change::Polling(hz) => !settings.stale && settings.polling_hz == hz,
         }
@@ -139,7 +141,7 @@ impl Change {
     pub fn write(&self, device: &mut Device, settings: &MouseSettings) -> Res<()> {
         let p = settings.profile;
         match *self {
-            Change::DpiStage(i) => {
+            Change::DpiStage(i, _) => {
                 // 1-based on the wire, 1..=ESTAGIOS_MAX: `fits` bounds it.
                 let stage = u8::try_from(i + 1).unwrap_or(u8::MAX);
                 device.gravar_chave(p, Chave::DpiAtivo, stage)
@@ -160,7 +162,7 @@ impl Change {
     pub fn acked(&self, settings: &MouseSettings) -> MouseSettings {
         let mut next = settings.clone();
         match *self {
-            Change::DpiStage(i) => next.dpi_active = i,
+            Change::DpiStage(i, _) => next.dpi_active = i,
             Change::Polling(hz) => next.polling_hz = hz,
             Change::Profile(p) => {
                 next.profile = p;
@@ -174,7 +176,7 @@ impl Change {
     /// "polling 1000 Hz").
     pub fn describe(&self) -> String {
         match *self {
-            Change::DpiStage(i) => format!("palier DPI {}", i + 1),
+            Change::DpiStage(i, _) => format!("palier DPI {}", i + 1),
             Change::Profile(p) => format!("profil {}", p + 1),
             Change::Polling(hz) => format!("polling {hz} Hz"),
         }
@@ -321,9 +323,11 @@ mod tests {
             polling_hz: 1000,
             ..Default::default()
         };
-        assert!(Change::DpiStage(0).fits(&s));
-        assert!(!Change::DpiStage(2).fits(&s));
-        assert!(Change::DpiStage(1).is_set(&s));
+        assert!(Change::DpiStage(0, (400, 400)).fits(&s));
+        assert!(!Change::DpiStage(2, (400, 400)).fits(&s));
+        // The table changed since the menu showed it: dropped.
+        assert!(!Change::DpiStage(0, (800, 800)).fits(&s));
+        assert!(Change::DpiStage(1, (800, 800)).is_set(&s));
         assert!(Change::Profile(2).fits(&s));
         assert!(!Change::Profile(PERFIS).fits(&s));
         assert!(Change::Profile(0).is_set(&s));
@@ -336,12 +340,12 @@ mod tests {
         assert_eq!(s.polling_rates(), [125, 250, 500, 1000, 2000, 4000, 8000]);
         // Stale table: only a profile change goes.
         s.stale = true;
-        assert!(!Change::DpiStage(0).fits(&s));
+        assert!(!Change::DpiStage(0, (400, 400)).fits(&s));
         assert!(!Change::Polling(500).fits(&s));
         assert!(!Change::Polling(1000).is_set(&s));
         assert!(Change::Profile(1).fits(&s));
-        assert!(Change::DpiStage(0).same_kind(&Change::DpiStage(1)));
-        assert!(!Change::DpiStage(0).same_kind(&Change::Profile(0)));
+        assert!(Change::DpiStage(0, (400, 400)).same_kind(&Change::DpiStage(1, (800, 800))));
+        assert!(!Change::DpiStage(0, (400, 400)).same_kind(&Change::Profile(0)));
     }
 
     #[test]
@@ -350,7 +354,7 @@ mod tests {
         let mut d = device(&sim);
         let mut s = read(&mut d, Ligacao::Receptor8k, None).unwrap();
         s.profile = 1;
-        Change::DpiStage(4).write(&mut d, &s).unwrap();
+        Change::DpiStage(4, (6400, 6400)).write(&mut d, &s).unwrap();
         Change::Polling(8000).write(&mut d, &s).unwrap();
         assert_eq!(d.ler_chave(1, Chave::DpiAtivo).unwrap(), 5);
         assert_eq!(d.ler_chave(1, Chave::Polling).unwrap(), 0x80);
@@ -360,7 +364,7 @@ mod tests {
         assert_eq!(d.perfil_ativo().unwrap(), 2);
         let acked = Change::Polling(8000).acked(&s);
         assert_eq!(acked.polling_hz, 8000);
-        assert_eq!(Change::DpiStage(4).acked(&s).dpi_active, 4);
+        assert_eq!(Change::DpiStage(4, (6400, 6400)).acked(&s).dpi_active, 4);
         let switched = Change::Profile(2).acked(&s);
         assert_eq!((switched.profile, switched.stale), (2, true));
     }

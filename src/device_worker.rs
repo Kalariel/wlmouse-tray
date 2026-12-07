@@ -57,13 +57,21 @@
 //!   without waiting: if another program holds it, the poll is retried
 //!   after [`Timing::retry`]; otherwise it is held for the command only.
 //!
-//! A refresh asked through a [`Remote`] goes through the same three
-//! guards: it only brings the next poll forward. If a guard holds it back,
-//! it stays pending and goes out as soon as the guard clears (end of
-//! `min_gap`, `wlmouse-app` closed, lock released; the last two are checked
-//! every [`Timing::retry`] meanwhile). Refreshes asked before the end of
-//! the last command are already answered by it, and pending ones collapse
-//! into a single poll.
+//! A refresh asked through a [`Remote`] (left click) goes through the same
+//! guards: it only brings the next poll forward, and as a user action it
+//! waits [`Timing::action_gap`] (1 s) after the last command instead of
+//! `min_gap`. If a guard holds it back, it stays pending and goes out as
+//! soon as the guard clears (end of the gap, `wlmouse-app` closed, lock
+//! released; the last two are checked every [`Timing::retry`] meanwhile).
+//! Refreshes asked before the end of the last command are already answered
+//! by it, and pending ones collapse into a single poll.
+//!
+//! While a guard holds commands back, it is checked again every
+//! [`Timing::retry`] (a `/proc` scan or a `flock`, nothing sent to the
+//! mouse), so that the published [`TrayState::blocked`] clears within about
+//! a second of the guard clearing. Once `wlmouse-app` has quit, the next
+//! command re-reads all the settings: the app may have changed them without
+//! any event.
 //!
 //! # Settings
 //!
@@ -92,11 +100,15 @@
 //! A [`Change`] picked in the menu ([`Remote::apply`]) is a user action: it
 //! goes through the same guards as a poll (`wlmouse-app`, lock, one command
 //! at a time), but only [`Timing::action_gap`] (1 s) after the last command
-//! instead of [`Timing::min_gap`]. Held back, it stays pending; a newer
-//! change of the same kind replaces it (two DPI clicks: only the last one is
-//! sent). Pending changes go out one per command, in the order asked, each
-//! checked first against the published settings (dropped if already in
-//! place, or if the settings are unknown or stale for it).
+//! instead of [`Timing::min_gap`]. Held back by the gap or the lock, it
+//! stays pending; a newer change of the same kind replaces it (two DPI
+//! clicks: only the last one is sent). While `wlmouse-app` runs, it is
+//! dropped instead (and logged): the app may change the settings meanwhile,
+//! and the mouse is never touched while it runs. Pending changes go out one
+//! per command, in the order asked, each checked first against the
+//! published settings (dropped if already in place, if the settings are
+//! unknown or stale for it, or if the DPI table changed since the menu
+//! showed it).
 //!
 //! The settings move only once the mouse acknowledged the write: a DPI
 //! stage or polling rate is then taken from the change itself, a profile
@@ -780,7 +792,7 @@ pub fn change_at(
                 ),
             }
         }
-        Change::DpiStage(_) | Change::Polling(_) => Outcome::Done(change.acked(settings)),
+        Change::DpiStage(..) | Change::Polling(_) => Outcome::Done(change.acked(settings)),
     }
 }
 
@@ -1116,7 +1128,9 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 None
             };
             if change.is_some() || now >= next_poll {
-                let gap = if change.is_some() {
+                // A user action (menu change, left click) waits less than
+                // the automatic reads.
+                let gap = if change.is_some() || self.refresh_pending {
                     self.timing.action_gap
                 } else {
                     self.timing.min_gap
@@ -1135,23 +1149,30 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                         debug!("{APP_PROCESS} en cours : pas de commande, écoute seule");
                         busy_reported = true;
                     }
+                    // The app may change the settings meanwhile: a change
+                    // is never kept for later (the menu greys out at once).
+                    self.drop_changes(&format!("{APP_PROCESS} en cours"));
                     if let Flow::Quit = self.set_blocked(Some(Blocked::App)) {
                         return Flow::Quit;
                     }
-                    // A pending refresh or change goes out as soon as the
-                    // app quits.
-                    if change.is_some() {
-                        next_action = now + self.timing.retry;
-                    } else {
-                        next_poll = now
-                            + if self.refresh_pending {
-                                self.timing.retry
-                            } else {
-                                self.timing.poll
-                            };
-                    }
+                    // Checked again every `retry` (a /proc scan, nothing
+                    // sent): the menu comes back soon after the app quits,
+                    // and a pending refresh goes out then.
+                    next_poll = now + self.timing.retry;
+                } else if busy_reported && change.is_some() {
+                    // The app just quit, and a change came first: drop it
+                    // and read the settings before anything else (below).
+                    self.drop_changes(&format!("{APP_PROCESS} à peine fermé"));
+                    next_poll = now;
+                    continue;
                 } else if let Some(guard) = self.take_lock() {
-                    busy_reported = false;
+                    if busy_reported {
+                        // It may have changed the DPI table, polling rate
+                        // or profile without any event.
+                        debug!("{APP_PROCESS} fermé : relecture des réglages");
+                        self.want_settings(Scope::All);
+                        busy_reported = false;
+                    }
                     lock_busy_reported = false;
                     let flow = match change {
                         Some(change) => {
@@ -1270,9 +1291,12 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     let Some(event) = event else { continue };
                     let now = Instant::now();
                     match event {
-                        // A pending refresh or settings read still goes out.
+                        // A pending refresh or settings read still goes out,
+                        // and a guard keeps being checked every `retry`.
                         Event::Battery { .. }
-                            if !self.refresh_pending && self.settings_wanted.is_none() =>
+                            if !self.refresh_pending
+                                && self.settings_wanted.is_none()
+                                && self.state.blocked.is_none() =>
                         {
                             next_poll = now + self.timing.fallback;
                         }
@@ -1428,6 +1452,13 @@ impl<C: Connector, S: StateSink> Run<C, S> {
         None
     }
 
+    /// Drops every pending change, logging each with `why`.
+    fn drop_changes(&mut self, why: &str) {
+        for change in self.actions.drain(..) {
+            eprintln!("wlmouse-tray : {} : {why}, abandonné", change.describe());
+        }
+    }
+
     /// Sends `change` (the first pending one) under `guard`, and publishes
     /// what the mouse acknowledged.
     fn send_change(&mut self, found: &Found, change: Change, guard: Option<LockGuard>) -> Flow {
@@ -1488,7 +1519,16 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 if applied {
                     debug!("palier DPI {stage}");
                 } else {
-                    // Unknown settings, table or value: read them.
+                    // Unknown settings, table or value: read them. Logged
+                    // apart, to spot an event whose (X, Y) never match the
+                    // table (other units): a read at every DPI button press.
+                    let known = next.settings.as_ref().and_then(|s| {
+                        usize::from(stage)
+                            .checked_sub(1)
+                            .and_then(|i| s.dpi_stages.get(i))
+                            .copied()
+                    });
+                    debug!("palier DPI {stage} {dpi:?} hors des réglages connus ({known:?}) : relecture");
                     self.want_settings(Scope::Active);
                 }
             }
@@ -2311,15 +2351,17 @@ mod tests {
     }
 
     #[test]
-    fn refresh_waits_for_min_gap() {
+    fn refresh_waits_for_action_gap() {
         let sim = sim_events();
         let lock_dir = temp_lock("refresh-gap");
         let probe = Probe::new(&sim, &lock_dir.1);
         let opens = probe.opens.clone();
         let opened_at = probe.opened_at.clone();
         let (tx, rx) = mpsc::channel();
+        // A user action: `action_gap`, not `min_gap`.
         let timing = Timing {
-            min_gap: Duration::from_millis(500),
+            min_gap: Duration::from_secs(10),
+            action_gap: Duration::from_millis(500),
             ..EVENTS_ONLY
         };
         let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
@@ -2328,7 +2370,7 @@ mod tests {
         worker.remote().refresh();
         // Too soon after the first poll: deferred...
         thread::sleep(Duration::from_millis(200));
-        assert_eq!(opens.load(Ordering::SeqCst), 1, "min_gap bypassed");
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "action_gap bypassed");
         // ...not dropped.
         assert_eq!(recv(&rx), present(Some(60), false, false));
         assert_eq!(opens.load(Ordering::SeqCst), 2);
@@ -2336,7 +2378,12 @@ mod tests {
         // before it: measured between the two starts, it is a lower bound
         // whatever the scheduling of this thread.
         let at = lock(&opened_at).clone();
-        assert!(at[1] - at[0] >= timing.min_gap, "{:?}", at[1] - at[0]);
+        assert!(at[1] - at[0] >= timing.action_gap, "{:?}", at[1] - at[0]);
+        assert!(
+            at[1] - at[0] < Duration::from_secs(5),
+            "{:?}",
+            at[1] - at[0]
+        );
         worker.stop();
         fs::remove_dir_all(&lock_dir.0).unwrap();
     }
@@ -2420,7 +2467,7 @@ mod tests {
         let opens = probe.opens.clone();
         let (tx, rx) = mpsc::channel();
         let timing = Timing {
-            min_gap: Duration::from_millis(200),
+            action_gap: Duration::from_millis(200),
             ..EVENTS_ONLY
         };
         let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
@@ -2432,7 +2479,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(recv(&rx), present(Some(60), false, false));
-        // Well past another `min_gap`: still a single poll.
+        // Well past another `action_gap`: still a single poll.
         thread::sleep(Duration::from_millis(500));
         assert_eq!(opens.load(Ordering::SeqCst), 2);
         worker.stop();
@@ -2586,12 +2633,12 @@ mod tests {
         let opens = probe.opens.clone();
         let (tx, rx) = mpsc::channel();
         let timing = Timing {
-            min_gap: Duration::from_millis(300),
+            action_gap: Duration::from_millis(300),
             ..EVENTS_ONLY
         };
         let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
         assert_eq!(recv(&rx), present(Some(82), false, false));
-        // Deferred by `min_gap`, then a battery event comes: it would push
+        // Deferred by `action_gap`, then a battery event comes: it would push
         // the next poll to `fallback` (1 h) if nothing was pending.
         sim.set_battery(60, false, false);
         worker.remote().refresh();
@@ -2820,7 +2867,7 @@ mod tests {
         let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
         assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
         let before = sent(&sim);
-        worker.remote().apply(Change::DpiStage(0));
+        worker.remote().apply(Change::DpiStage(0, (400, 400)));
         let mut expected = sim_settings();
         expected.dpi_active = 0;
         assert_eq!(recv_full(&rx).settings, Some(expected));
@@ -2828,7 +2875,7 @@ mod tests {
         assert_eq!(sent(&sim) - before, 1);
         assert_eq!(writes(&sim), [[1, 0x02, 1, 1]]);
         // The stage already active: no command.
-        worker.remote().apply(Change::DpiStage(0));
+        worker.remote().apply(Change::DpiStage(0, (400, 400)));
         thread::sleep(Duration::from_millis(100));
         assert_eq!(sent(&sim) - before, 1);
         assert!(rx.try_recv().is_err());
@@ -2881,6 +2928,46 @@ mod tests {
     }
 
     #[test]
+    fn own_profile_switch_event_sends_no_command() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("own-profile");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            wake: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
+        worker.remote().apply(Change::Profile(1));
+        let switched = recv_full(&rx).settings.expect("settings");
+        assert_eq!((switched.profile, switched.stale), (1, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        // The mouse notifies the switch we made: nothing to send.
+        sim.emit(&profile(2));
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            2,
+            "command for our own switch"
+        );
+        assert!(rx.try_recv().is_err());
+        // Events do get through: a switch made on the mouse is read.
+        lock(&sim.mouse.st).ativo = 3;
+        sim.emit(&profile(3));
+        assert!(recv_full(&rx).settings.is_some_and(|s| s.stale));
+        let state = recv_full(&rx);
+        assert_eq!(
+            state.settings.map(|s| (s.profile, s.stale)),
+            Some((2, false))
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 3);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
     fn profile_switched_but_unread_is_read_again() {
         let sim = sim_events();
         let (tx, rx) = mpsc::channel();
@@ -2922,7 +3009,7 @@ mod tests {
         assert_eq!(sent(&sim) - before, FAST_TEMPOS.tentativas as usize);
         assert!(rx.try_recv().is_err(), "settings moved without an ack");
         // Not retried, and the next change still goes through.
-        worker.remote().apply(Change::DpiStage(4));
+        worker.remote().apply(Change::DpiStage(4, (6400, 6400)));
         let mut expected = sim_settings();
         expected.dpi_active = 4;
         assert_eq!(recv_full(&rx).settings, Some(expected));
@@ -2947,7 +3034,7 @@ mod tests {
         assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
 
         // A user action: `action_gap` after the last command, not `min_gap`.
-        worker.remote().apply(Change::DpiStage(0));
+        worker.remote().apply(Change::DpiStage(0, (400, 400)));
         assert_eq!(recv_full(&rx).settings.map(|s| s.dpi_active), Some(0));
         let at = lock(&opened_at).clone();
         assert!(at[1] - at[0] >= timing.action_gap, "{:?}", at[1] - at[0]);
@@ -2974,7 +3061,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_wait_for_the_app_and_the_last_one_wins() {
+    fn changes_are_dropped_while_the_app_runs() {
         let sim = sim_events();
         let lock_dir = temp_lock("action-app");
         let probe = Probe::new(&sim, &lock_dir.1);
@@ -2988,13 +3075,15 @@ mod tests {
         assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
         sim.set_busy(true);
         let remote = worker.remote();
-        remote.apply(Change::DpiStage(0));
+        remote.apply(Change::DpiStage(0, (400, 400)));
         remote.apply(Change::Polling(500));
-        remote.apply(Change::DpiStage(3));
-        // Held back, and the menu told why; the settings did not move.
+        // Not sent, the menu told why at once; the settings did not move.
         let state = recv_full(&rx);
         assert_eq!(state.blocked, Some(Blocked::App));
         assert_eq!(state.settings, Some(sim_settings()));
+        // A battery event does not delay the next check to `fallback`.
+        sim.emit(&battery(70, false));
+        assert_eq!(recv_full(&rx).blocked, Some(Blocked::App));
         thread::sleep(Duration::from_millis(100));
         assert_eq!(
             opens.load(Ordering::SeqCst),
@@ -3002,8 +3091,42 @@ mod tests {
             "command while the app runs"
         );
 
-        // The app quits: the rate, then only the last DPI stage.
+        // The app changed the rate, then quits: no write, the settings are
+        // read again, and the menu is free within `retry` (not `poll`, 1 h).
+        set_sim(&sim, 1, 0x00, 1, vec![0x04]);
+        let t0 = Instant::now();
         sim.set_busy(false);
+        let state = recv_until(&rx, |s| s.blocked.is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        let mut expected = sim_settings();
+        expected.polling_hz = 250;
+        assert_eq!(state.settings, Some(expected));
+        assert_eq!(writes(&sim), Vec::<[u8; 4]>::new());
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn last_change_of_a_kind_wins_behind_the_lock() {
+        let (dir, lock) = temp_lock("action-last");
+        let sim = sim_events();
+        let probe = Probe::new(&sim, &lock);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
+        let held = lock.try_acquire().unwrap().expect("free lock");
+        let remote = worker.remote();
+        remote.apply(Change::DpiStage(0, (400, 400)));
+        remote.apply(Change::Polling(500));
+        remote.apply(Change::DpiStage(3, (3200, 3200)));
+        assert_eq!(recv_full(&rx).blocked, Some(Blocked::Lock));
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "command under a held lock");
+        // Released: the rate, then only the last DPI stage.
+        drop(held);
         let mut expected = sim_settings();
         expected.polling_hz = 500;
         expected.dpi_active = 3;
@@ -3013,7 +3136,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(opens.load(Ordering::SeqCst), 3);
         worker.stop();
-        fs::remove_dir_all(&lock_dir.0).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3027,7 +3150,7 @@ mod tests {
         let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
         assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
         let held = lock.try_acquire().unwrap().expect("free lock");
-        worker.remote().apply(Change::DpiStage(1));
+        worker.remote().apply(Change::DpiStage(1, (800, 800)));
         assert_eq!(recv_full(&rx).blocked, Some(Blocked::Lock));
         thread::sleep(Duration::from_millis(100));
         assert_eq!(opens.load(Ordering::SeqCst), 1, "command under a held lock");
@@ -3050,7 +3173,7 @@ mod tests {
         // The battery read only, with its retries: no settings exchange.
         assert_eq!(sent(&sim), FAST_TEMPOS.tentativas as usize);
         // Settings unknown (greyed menu): a late change is dropped.
-        worker.remote().apply(Change::DpiStage(0));
+        worker.remote().apply(Change::DpiStage(0, (400, 400)));
         thread::sleep(Duration::from_millis(100));
         assert_eq!(sent(&sim), FAST_TEMPOS.tentativas as usize);
         assert!(rx.try_recv().is_err());
@@ -3094,15 +3217,18 @@ mod tests {
     #[test]
     fn newer_change_replaces_a_pending_one_of_its_kind() {
         let mut run = run_for(&sim());
-        assert_eq!(run.take(Command::Apply(Change::DpiStage(0))), Wake::Asked);
+        assert_eq!(
+            run.take(Command::Apply(Change::DpiStage(0, (400, 400)))),
+            Wake::Asked
+        );
         run.take(Command::Apply(Change::Polling(500)));
-        run.take(Command::Apply(Change::DpiStage(2)));
+        run.take(Command::Apply(Change::DpiStage(2, (1600, 1600))));
         run.take(Command::Apply(Change::Profile(1)));
         assert_eq!(
             run.actions,
             [
                 Change::Polling(500),
-                Change::DpiStage(2),
+                Change::DpiStage(2, (1600, 1600)),
                 Change::Profile(1)
             ]
         );
