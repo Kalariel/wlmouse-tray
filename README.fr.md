@@ -201,8 +201,8 @@ L'interface (menu, infobulle, notifications, `--help`) est en français
 quand la langue du système est le français, en anglais sinon. La langue
 est tirée de la première variable non vide parmi `LC_ALL`, `LC_MESSAGES`
 et `LANG` ; comme avec gettext, la première entrée de `LANGUAGE` passe
-devant, sauf si la locale est `C` ou `POSIX`. Les messages du journal ne
-sont pas traduits.
+devant, sauf si la locale est `C` ou `POSIX`. Les messages du journal sont
+toujours en anglais.
 
 Le sous-menu **Language / Langue** (titré dans les deux langues pour être
 trouvé dans l'une comme dans l'autre) propose « Auto (système) », qui suit

@@ -124,8 +124,8 @@ pub fn launch_from(
     }
     let Some(systemd_run) = find_in(path, SYSTEMD_RUN) else {
         eprintln!(
-            "wlmouse-tray : {SYSTEMD_RUN} introuvable dans le PATH : {} lancé \
-             directement, il s'arrêtera avec le service",
+            "wlmouse-tray: {SYSTEMD_RUN} not found in PATH: launching {} \
+             directly, it will stop with the service",
             program.display()
         );
         return spawn_reaped(&direct(), on_visible);
@@ -135,8 +135,8 @@ pub fn launch_from(
         Ok(child) => reap(child, &scoped, on_visible),
         Err(e) => {
             eprintln!(
-                "wlmouse-tray : lancement de {} impossible ({e}) : {} lancé \
-                 directement, il s'arrêtera avec le service",
+                "wlmouse-tray: cannot launch {} ({e}): launching {} \
+                 directly, it will stop with the service",
                 systemd_run.display(),
                 program.display()
             );
@@ -187,20 +187,20 @@ fn reap(
             match status {
                 Ok(status) if !status.success() => {
                     eprintln!(
-                        "wlmouse-tray : {}",
+                        "wlmouse-tray: {}",
                         exit_message(starter.as_deref(), &app, &status)
                     );
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("wlmouse-tray : attente de {} : {e}", app.display()),
+                Err(e) => eprintln!("wlmouse-tray: waiting for {}: {e}", app.display()),
             }
         });
     if let Err(e) = spawned {
         // The app runs anyway: only its reaping and the refresh are lost.
         eprintln!(
-            "wlmouse-tray : thread d'attente de {app_name} impossible ({e}) : l'application \
-             tourne mais ne sera pas récupérée à sa sortie et le menu ne sera \
-             pas rafraîchi"
+            "wlmouse-tray: cannot start the thread waiting for {app_name} ({e}): \
+             the application runs but will not be reaped when it exits, and \
+             the menu will not be refreshed"
         );
     }
     Ok(())
@@ -211,11 +211,8 @@ fn reap(
 /// went through it, since it may have failed before running the app.
 fn exit_message(starter: Option<&str>, app: &Path, status: &impl std::fmt::Display) -> String {
     match starter {
-        Some(starter) => format!(
-            "{starter} (lançant {}) s'est terminé : {status}",
-            app.display()
-        ),
-        None => format!("{} s'est terminé : {status}", app.display()),
+        Some(starter) => format!("{starter} (launching {}) exited: {status}", app.display()),
+        None => format!("{} exited: {status}", app.display()),
     }
 }
 
@@ -501,12 +498,12 @@ mod tests {
         let app = Path::new("/home/u/.local/bin/wlmouse-app");
         assert_eq!(
             exit_message(Some("/usr/bin/systemd-run"), app, &"exit status: 1"),
-            "/usr/bin/systemd-run (lançant /home/u/.local/bin/wlmouse-app) \
-             s'est terminé : exit status: 1"
+            "/usr/bin/systemd-run (launching /home/u/.local/bin/wlmouse-app) \
+             exited: exit status: 1"
         );
         assert_eq!(
             exit_message(None, app, &"exit status: 1"),
-            "/home/u/.local/bin/wlmouse-app s'est terminé : exit status: 1"
+            "/home/u/.local/bin/wlmouse-app exited: exit status: 1"
         );
     }
 

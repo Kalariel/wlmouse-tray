@@ -149,7 +149,7 @@ impl Change {
             Change::Profile(p) => device.ativar_perfil(p),
             Change::Polling(hz) => {
                 let code = polling_cod(hz).ok_or_else(|| {
-                    wlmouse_core::device::Erro::Conferencia(format!("{hz} Hz inconnu"))
+                    wlmouse_core::device::Erro::Conferencia(format!("unknown rate {hz} Hz"))
                 })?;
                 device.gravar_chave(p, Chave::Polling, code)
             }
@@ -172,12 +172,12 @@ impl Change {
         next
     }
 
-    /// French description, for the log ("palier DPI 3", "profil 2",
+    /// Description for the log ("DPI stage 3", "profile 2",
     /// "polling 1000 Hz").
     pub fn describe(&self) -> String {
         match *self {
-            Change::DpiStage(i, _) => format!("palier DPI {}", i + 1),
-            Change::Profile(p) => format!("profil {}", p + 1),
+            Change::DpiStage(i, _) => format!("DPI stage {}", i + 1),
+            Change::Profile(p) => format!("profile {}", p + 1),
             Change::Polling(hz) => format!("polling {hz} Hz"),
         }
     }
@@ -227,13 +227,13 @@ impl MouseSettings {
             })
             .collect();
         format!(
-            "profil {} {:?}, DPI [{}], {} Hz{}",
+            "profile {} {:?}, DPI [{}], {} Hz{}",
             self.profile + 1,
             self.profile_names,
             stages.join(" "),
             self.polling_hz,
             if self.high_polling {
-                " (jusqu'à 8000)"
+                " (up to 8000)"
             } else {
                 ""
             }
@@ -311,7 +311,7 @@ mod tests {
         s.stale = false;
         assert_eq!(
             s.describe(),
-            "profil 1 [\"\", \"\", \"\"], DPI [400 *800×600], 0 Hz"
+            "profile 1 [\"\", \"\", \"\"], DPI [400 *800×600], 0 Hz"
         );
     }
 

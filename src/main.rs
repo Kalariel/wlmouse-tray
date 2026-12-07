@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     let config_path = config::path_from_env();
     let lang_choice = config_path
         .as_deref()
-        .map(|path| config::load(path, &mut |msg| eprintln!("wlmouse-tray : {msg}")))
+        .map(|path| config::load(path, &mut |msg| eprintln!("wlmouse-tray: {msg}")))
         .unwrap_or_default()
         .lang;
     let lang = SharedLang::new(lang_choice.resolve(Lang::from_env));
@@ -83,7 +83,7 @@ fn main() -> ExitCode {
     ) {
         Ok(tray) => tray,
         Err(e) => {
-            eprintln!("wlmouse-tray : impossible de créer l'icône de notification : {e}");
+            eprintln!("wlmouse-tray: cannot create the tray icon: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -95,7 +95,7 @@ fn main() -> ExitCode {
         _ => match Notifier::spawn(lang) {
             Ok(notifier) => Some(notifier),
             Err(e) => {
-                eprintln!("wlmouse-tray : impossible de lancer les notifications : {e}");
+                eprintln!("wlmouse-tray: cannot start notifications: {e}");
                 tray.shutdown();
                 return ExitCode::FAILURE;
             }
@@ -122,7 +122,7 @@ fn main() -> ExitCode {
     let worker = match worker.transpose() {
         Ok(worker) => worker,
         Err(e) => {
-            eprintln!("wlmouse-tray : impossible de lancer la lecture de la souris : {e}");
+            eprintln!("wlmouse-tray: cannot start the mouse reader: {e}");
             tray.shutdown();
             return ExitCode::FAILURE;
         }
@@ -159,7 +159,7 @@ fn main() -> ExitCode {
         Quit::Requested => ExitCode::SUCCESS,
         Quit::TrayGone => {
             // Not a clean exit: systemd's Restart=on-failure brings it back.
-            eprintln!("wlmouse-tray : l'icône de notification s'est arrêtée");
+            eprintln!("wlmouse-tray: the tray icon stopped");
             ExitCode::FAILURE
         }
     }

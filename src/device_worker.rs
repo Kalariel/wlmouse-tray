@@ -151,8 +151,8 @@ pub const APP_PROCESS: &str = "wlmouse-app";
 pub const STOP_SLICE: Duration = Duration::from_millis(250);
 
 /// Hint appended to permission errors on the hidraw nodes.
-const PERMISSION_HINT: &str = "vérifier la règle udev des nœuds /dev/hidraw* \
-     de la souris et l'appartenance au groupe « users »";
+const PERMISSION_HINT: &str = "check the udev rule for the mouse's /dev/hidraw* \
+     nodes and membership of the \"users\" group";
 
 fn debug_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -227,7 +227,7 @@ pub enum Poll {
     /// No receiver / cable found, or it went away during the command.
     Absent,
     /// Anything else (refused command, I/O or permission error...). Treated
-    /// as transient: the displayed state is kept. Holds a French message.
+    /// as transient: the displayed state is kept. Holds a log message.
     Failed(String),
 }
 
@@ -300,17 +300,17 @@ pub fn classify(result: Res<(u8, bool)>) -> Poll {
         Ok((level, charging)) => Poll::Battery { level, charging },
         Err(Erro::MouseAusente) => Poll::Asleep,
         Err(e) if e.desconectou() => Poll::Absent,
-        Err(e) => Poll::Failed(format!("lecture de la batterie : {e}")),
+        Err(e) => Poll::Failed(format!("reading battery: {e}")),
     }
 }
 
-/// French message for an error opening one of the mouse's nodes, with a
+/// Log message for an error opening one of the mouse's nodes, with a
 /// hint when it is a permission problem.
 fn open_error(what: &str, e: &io::Error) -> String {
     if e.kind() == io::ErrorKind::PermissionDenied {
-        format!("ouverture de {what} : {e} ({PERMISSION_HINT})")
+        format!("opening {what}: {e} ({PERMISSION_HINT})")
     } else {
-        format!("ouverture de {what} : {e}")
+        format!("opening {what}: {e}")
     }
 }
 
@@ -390,13 +390,10 @@ impl Connector for RealMouse {
 
     fn listen(&mut self, found: &Found) -> io::Result<Option<Box<dyn EventSource>>> {
         let Some(events) = entrada::procurar(&found.path).eventos else {
-            debug!(
-                "pas d'interface d'événements à côté de {}",
-                found.path.display()
-            );
+            debug!("no event interface next to {}", found.path.display());
             return Ok(None);
         };
-        debug!("écoute des événements sur {}", events.display());
+        debug!("listening for events on {}", events.display());
         let reader = Leitor::open(&events)?;
         Ok(Some(Box::new(reader)))
     }
@@ -560,7 +557,7 @@ impl SimulatedMouse {
         } else {
             Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "souris simulée débranchée",
+                "simulated mouse unplugged",
             ))
         }
     }
@@ -668,7 +665,7 @@ impl EventSource for SimulatedEvents {
         loop {
             self.sim.check_plugged()?;
             if q.fail.swap(false, Ordering::SeqCst) {
-                return Err(io::Error::other("interface d'événements simulée cassée"));
+                return Err(io::Error::other("simulated event interface broken"));
             }
             if !reports.is_empty() {
                 let report = reports.remove(0);
@@ -701,7 +698,7 @@ pub fn poll_at(connector: &mut dyn Connector, found: &Found) -> Poll {
 pub struct Reading {
     pub poll: Poll,
     /// `None`: not read (not asked, or the mouse is not awake). An error is
-    /// a French message.
+    /// a log message.
     pub settings: Option<Result<MouseSettings, String>>,
 }
 
@@ -725,7 +722,7 @@ pub fn read_at(
         }
         Err(e) => {
             return Reading {
-                poll: Poll::Failed(open_error("la souris", &e)),
+                poll: Poll::Failed(open_error("the mouse", &e)),
                 settings: None,
             }
         }
@@ -735,7 +732,7 @@ pub fn read_at(
     let settings = scope.filter(|_| awake).map(|scope| {
         let names = names.filter(|_| scope == Scope::Active);
         mouse_settings::read(&mut device, found.link, names)
-            .map_err(|e| format!("lecture des réglages : {e}"))
+            .map_err(|e| format!("reading settings: {e}"))
     });
     Reading { poll, settings }
 }
@@ -747,11 +744,11 @@ pub enum Outcome {
     /// change).
     Done(MouseSettings),
     /// The profile was switched, but reading its settings failed: the new
-    /// profile, stale settings. A French message.
+    /// profile, stale settings. A log message.
     Switched(MouseSettings, String),
     /// Not applied (refused, mouse asleep or gone, I/O error...): the
     /// settings stay. What it says about the mouse, if anything, and a
-    /// French message.
+    /// log message.
     Failed(Option<Poll>, String),
 }
 
@@ -768,11 +765,9 @@ pub fn change_at(
     let mut device = match connector.open(found) {
         Ok(device) => device,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Outcome::Failed(Some(Poll::Absent), format!("{what} : souris introuvable"))
+            return Outcome::Failed(Some(Poll::Absent), format!("{what}: mouse not found"))
         }
-        Err(e) => {
-            return Outcome::Failed(None, format!("{what} : {}", open_error("la souris", &e)))
-        }
+        Err(e) => return Outcome::Failed(None, format!("{what}: {}", open_error("the mouse", &e))),
     };
     if let Err(e) = change.write(&mut device, settings) {
         let poll = match &e {
@@ -780,7 +775,7 @@ pub fn change_at(
             e if e.desconectou() => Some(Poll::Absent),
             _ => None,
         };
-        return Outcome::Failed(poll, format!("{what} non appliqué : {e}"));
+        return Outcome::Failed(poll, format!("{what} not applied: {e}"));
     }
     match change {
         Change::Profile(_) => {
@@ -788,7 +783,7 @@ pub fn change_at(
                 Ok(read) => Outcome::Done(read),
                 Err(e) => Outcome::Switched(
                     change.acked(settings),
-                    format!("lecture des réglages après le {what} : {e}"),
+                    format!("reading settings after switching to {what}: {e}"),
                 ),
             }
         }
@@ -912,7 +907,7 @@ impl Worker {
         let _ = self.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
-                eprintln!("wlmouse-tray : le fil de lecture de la souris a paniqué");
+                eprintln!("wlmouse-tray: mouse reader thread panicked");
             }
         }
     }
@@ -994,10 +989,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     // No mouse, no settings: a change asked meanwhile (the
                     // menu was open) is not kept for later.
                     if !self.actions.is_empty() {
-                        debug!(
-                            "pas de souris : {} changement(s) abandonné(s)",
-                            self.actions.len()
-                        );
+                        debug!("no mouse: {} change(s) dropped", self.actions.len());
                         self.actions.clear();
                     }
                     flow
@@ -1030,7 +1022,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
     /// Prints `msg` unless it is the last error printed.
     fn error(&mut self, msg: String) {
         if self.last_error.as_deref() != Some(msg.as_str()) {
-            eprintln!("wlmouse-tray : {msg}");
+            eprintln!("wlmouse-tray: {msg}");
             self.last_error = Some(msg);
         }
     }
@@ -1075,17 +1067,17 @@ impl<C: Connector, S: StateSink> Run<C, S> {
             Command::Stop => Wake::Stop,
             Command::Refresh(at) => {
                 if self.last_poll.is_some_and(|end| at <= end) {
-                    debug!("actualisation demandée pendant la dernière lecture : ignorée");
+                    debug!("refresh requested during the last read: ignored");
                     return Wake::Idle;
                 }
                 if !self.refresh_pending {
-                    debug!("actualisation demandée");
+                    debug!("refresh requested");
                     self.refresh_pending = true;
                 }
                 Wake::Asked
             }
             Command::Apply(change) => {
-                debug!("demandé : {}", change.describe());
+                debug!("requested: {}", change.describe());
                 self.actions.retain(|pending| !pending.same_kind(&change));
                 self.actions.push(change);
                 Wake::Asked
@@ -1095,14 +1087,14 @@ impl<C: Connector, S: StateSink> Run<C, S> {
 
     /// Follows `found` until discovery picks something else.
     fn session(&mut self, found: &Found) -> Flow {
-        debug!("session : {} ({})", found.path.display(), found.link.nome());
+        debug!("session: {} ({})", found.path.display(), found.link.nome());
         // Whether to try `listen` again at the next rediscovery check (it
         // failed to open, or reading it failed).
         let mut relisten = false;
         let mut events = match self.connector.listen(found) {
             Ok(events) => events,
             Err(e) => {
-                self.error(open_error("l'interface d'événements", &e));
+                self.error(open_error("the event interface", &e));
                 relisten = true;
                 None
             }
@@ -1146,12 +1138,12 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     }
                 } else if self.connector.busy() {
                     if !busy_reported {
-                        debug!("{APP_PROCESS} en cours : pas de commande, écoute seule");
+                        debug!("{APP_PROCESS} running: no commands, listening only");
                         busy_reported = true;
                     }
                     // The app may change the settings meanwhile: a change
                     // is never kept for later (the menu greys out at once).
-                    self.drop_changes(&format!("{APP_PROCESS} en cours"));
+                    self.drop_changes(&format!("{APP_PROCESS} running"));
                     if let Flow::Quit = self.set_blocked(Some(Blocked::App)) {
                         return Flow::Quit;
                     }
@@ -1162,14 +1154,14 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 } else if busy_reported && change.is_some() {
                     // The app just quit, and a change came first: drop it
                     // and read the settings before anything else (below).
-                    self.drop_changes(&format!("{APP_PROCESS} à peine fermé"));
+                    self.drop_changes(&format!("{APP_PROCESS} just closed"));
                     next_poll = now;
                     continue;
                 } else if let Some(guard) = self.take_lock() {
                     if busy_reported {
                         // It may have changed the DPI table, polling rate
                         // or profile without any event.
-                        debug!("{APP_PROCESS} fermé : relecture des réglages");
+                        debug!("{APP_PROCESS} closed: re-reading settings");
                         self.want_settings(Scope::All);
                         busy_reported = false;
                     }
@@ -1198,7 +1190,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                             // Answered (asleep included) or not: no retry for it.
                             self.refresh_pending = false;
                             let poll = reading.poll.clone();
-                            debug!("lecture : {poll:?}");
+                            debug!("poll: {poll:?}");
                             let answered = poll.answered();
                             if poll == Poll::Absent {
                                 // Gone, or about to be: check at once.
@@ -1227,7 +1219,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     }
                 } else {
                     if !lock_busy_reported {
-                        debug!("verrou des commandes occupé : commande reportée");
+                        debug!("command lock busy: command deferred");
                         lock_busy_reported = true;
                     }
                     if let Flow::Quit = self.set_blocked(Some(Blocked::Lock)) {
@@ -1244,19 +1236,19 @@ impl<C: Connector, S: StateSink> Run<C, S> {
             if now >= next_find {
                 let current = self.connector.find();
                 if current.as_ref() != Some(found) {
-                    debug!("fin de session, découverte : {current:?}");
+                    debug!("session ended, discovery: {current:?}");
                     return Flow::Continue;
                 }
                 next_find = now + self.timing.rediscover;
                 if relisten {
                     match self.connector.listen(found) {
                         Ok(source) => {
-                            debug!("écoute rétablie : {}", source.is_some());
+                            debug!("listening restored: {}", source.is_some());
                             events = source;
                             relisten = false;
                         }
                         // Already reported once; retried at the next check.
-                        Err(e) => debug!("interface d'événements toujours indisponible : {e}"),
+                        Err(e) => debug!("event interface still unavailable: {e}"),
                     }
                 }
             }
@@ -1287,7 +1279,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 Ok(Some(n)) => {
                     let report = &buf[..n];
                     let event = vendor_events::decode(report);
-                    debug!("événement : {} → {event:?}", vendor_events::hex(report));
+                    debug!("event: {} → {event:?}", vendor_events::hex(report));
                     let Some(event) = event else { continue };
                     let now = Instant::now();
                     match event {
@@ -1321,7 +1313,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     // Unplugged (hang-up) or broken: rediscover now; if the
                     // same device is still picked, poll meanwhile and listen
                     // again at that check.
-                    debug!("interface d'événements perdue : {e}");
+                    debug!("event interface lost: {e}");
                     events = None;
                     relisten = true;
                     next_find = Instant::now();
@@ -1345,13 +1337,13 @@ impl<C: Connector, S: StateSink> Run<C, S> {
             Ok(None) => None,
             Err(e) => {
                 let msg = format!(
-                    "verrou {} : {e} (commande envoyée sans verrou)",
+                    "lock {}: {e} (command sent without the lock)",
                     lock.path.display()
                 );
                 if self.lock_warned {
                     debug!("{msg}");
                 } else {
-                    eprintln!("wlmouse-tray : {msg}");
+                    eprintln!("wlmouse-tray: {msg}");
                     self.lock_warned = true;
                 }
                 Some(None)
@@ -1385,7 +1377,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
             self.settings_wanted = None;
             match settings {
                 Ok(settings) => {
-                    debug!("réglages : {}", settings.describe());
+                    debug!("settings: {}", settings.describe());
                     self.last_settings_error = None;
                     next.settings = Some(settings);
                 }
@@ -1401,7 +1393,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
     /// Prints a settings read error unless it is the last one printed.
     fn settings_error(&mut self, msg: String) {
         if self.last_settings_error.as_deref() != Some(msg.as_str()) {
-            eprintln!("wlmouse-tray : {msg}");
+            eprintln!("wlmouse-tray: {msg}");
             self.last_settings_error = Some(msg);
         }
     }
@@ -1438,15 +1430,15 @@ impl<C: Connector, S: StateSink> Run<C, S> {
     fn next_change(&mut self) -> Option<Change> {
         while let Some(&change) = self.actions.first() {
             let why = match &self.state.settings {
-                None => Some("réglages inconnus"),
-                Some(s) if !change.fits(s) => Some("hors des réglages connus"),
-                Some(s) if change.is_set(s) => Some("déjà en place"),
+                None => Some("settings unknown"),
+                Some(s) if !change.fits(s) => Some("not in the known settings"),
+                Some(s) if change.is_set(s) => Some("already set"),
                 Some(_) => None,
             };
             let Some(why) = why else {
                 return Some(change);
             };
-            debug!("{} : {why}, abandonné", change.describe());
+            debug!("{}: {why}, dropped", change.describe());
             self.actions.remove(0);
         }
         None
@@ -1455,7 +1447,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
     /// Drops every pending change, logging each with `why`.
     fn drop_changes(&mut self, why: &str) {
         for change in self.actions.drain(..) {
-            eprintln!("wlmouse-tray : {} : {why}, abandonné", change.describe());
+            eprintln!("wlmouse-tray: {}: {why}, dropped", change.describe());
         }
     }
 
@@ -1469,7 +1461,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
         let outcome = change_at(&mut self.connector, found, &settings, change);
         drop(guard);
         self.last_command = Some(Instant::now());
-        debug!("{} : {outcome:?}", change.describe());
+        debug!("{}: {outcome:?}", change.describe());
         match outcome {
             Outcome::Done(settings) => {
                 // A fresh reading of the new profile, if it was one.
@@ -1481,13 +1473,13 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 self.publish_settings(settings)
             }
             Outcome::Switched(settings, msg) => {
-                eprintln!("wlmouse-tray : {msg}");
+                eprintln!("wlmouse-tray: {msg}");
                 self.want_settings(Scope::Active);
                 self.publish_settings(settings)
             }
             Outcome::Failed(poll, msg) => {
                 // A user action: each failure is worth a line.
-                eprintln!("wlmouse-tray : {msg}");
+                eprintln!("wlmouse-tray: {msg}");
                 match poll {
                     Some(poll) => self.apply(&poll),
                     None => Flow::Continue,
@@ -1517,7 +1509,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     .as_mut()
                     .is_some_and(|s| s.set_dpi_stage(stage, dpi));
                 if applied {
-                    debug!("palier DPI {stage}");
+                    debug!("DPI stage {stage}");
                 } else {
                     // Unknown settings, table or value: read them. Logged
                     // apart, to spot an event whose (X, Y) never match the
@@ -1528,7 +1520,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                             .and_then(|i| s.dpi_stages.get(i))
                             .copied()
                     });
-                    debug!("palier DPI {stage} {dpi:?} hors des réglages connus ({known:?}) : relecture");
+                    debug!("DPI stage {stage} {dpi:?} not in the known settings ({known:?}): re-reading");
                     self.want_settings(Scope::Active);
                 }
             }
@@ -1537,7 +1529,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 match next.settings.as_mut() {
                     // Already read (e.g. after switching it from the menu).
                     Some(s) if s.profile == profile && !s.stale => {
-                        debug!("profil {} : déjà lu", profile + 1);
+                        debug!("profile {}: already read", profile + 1);
                     }
                     // Its DPI stages and polling rate come with it: show
                     // the new profile at once, the rest once read.
@@ -1555,7 +1547,7 @@ impl<C: Connector, S: StateSink> Run<C, S> {
     }
 
     fn want_settings(&mut self, scope: Scope) {
-        debug!("relecture des réglages demandée : {scope:?}");
+        debug!("settings re-read requested: {scope:?}");
         self.settings_wanted = self.settings_wanted.max(Some(scope));
     }
 }
@@ -3242,7 +3234,7 @@ mod tests {
                 level: 50,
                 charging: false,
             },
-            settings: Some(Err("lecture des réglages : x".to_owned())),
+            settings: Some(Err("reading settings: x".to_owned())),
         };
         // The battery answer clears `last_error`, not the settings one: the
         // same settings failure is printed once, not at every poll.
@@ -3251,7 +3243,7 @@ mod tests {
         assert_eq!(run.last_error, None);
         assert_eq!(
             run.last_settings_error.as_deref(),
-            Some("lecture des réglages : x")
+            Some("reading settings: x")
         );
     }
 }

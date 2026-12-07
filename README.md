@@ -195,7 +195,7 @@ The interface (menu, tooltip, notifications, `--help`) is in French when
 the system language is French, in English otherwise. The language is taken
 from the first non-empty of `LC_ALL`, `LC_MESSAGES` and `LANG`; as with
 gettext, the first entry of `LANGUAGE` takes precedence over them unless
-the locale is `C` or `POSIX`. Journal messages are not translated.
+the locale is `C` or `POSIX`. Journal messages are always in English.
 
 The **Language / Langue** submenu (titled in both languages so it can be
 found either way) offers **Auto (system)**, which follows the variables

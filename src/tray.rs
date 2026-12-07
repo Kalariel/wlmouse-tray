@@ -261,10 +261,7 @@ impl BeastTray {
         if let Err(e) =
             configurator::launch_from(program, self.under_systemd, &self.path, on_visible)
         {
-            eprintln!(
-                "wlmouse-tray : lancement de {} impossible : {e}",
-                program.display()
-            );
+            eprintln!("wlmouse-tray: cannot launch {}: {e}", program.display());
         }
     }
 
@@ -279,7 +276,7 @@ impl BeastTray {
         };
         if let Err(e) = config::save_lang(path, choice) {
             eprintln!(
-                "wlmouse-tray : enregistrement de la langue dans {} impossible : {e}",
+                "wlmouse-tray: cannot save the language to {}: {e}",
                 path.display()
             );
         }

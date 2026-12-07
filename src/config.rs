@@ -58,7 +58,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            warnings.push(format!("ligne {} ignorée (pas de « = ») : {line}", n + 1));
+            warnings.push(format!("line {} ignored (no \"=\"): {line}", n + 1));
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
@@ -68,7 +68,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 None => {
                     config.lang = LangChoice::Auto;
                     warnings.push(format!(
-                        "ligne {} : lang={value} invalide (auto, en ou fr), auto retenu",
+                        "line {}: invalid lang={value} (auto, en or fr), using auto",
                         n + 1
                     ));
                 }
@@ -85,14 +85,14 @@ pub fn load(path: &Path, log: &mut dyn FnMut(String)) -> Config {
         Ok(text) => {
             let (config, warnings) = parse(&text);
             for w in warnings {
-                log(format!("{} : {w}", path.display()));
+                log(format!("{}: {w}", path.display()));
             }
             config
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
         Err(e) => {
             log(format!(
-                "lecture de {} impossible ({e}) : réglages par défaut",
+                "cannot read {} ({e}): using defaults",
                 path.display()
             ));
             Config::default()
@@ -143,7 +143,7 @@ pub fn save_lang(path: &Path, choice: LangChoice) -> io::Result<()> {
     };
     let dir = target
         .parent()
-        .ok_or_else(|| io::Error::other("pas de dossier parent"))?;
+        .ok_or_else(|| io::Error::other("no parent directory"))?;
     fs::create_dir_all(dir)?;
     let old = match fs::read_to_string(&target) {
         Ok(text) => text,

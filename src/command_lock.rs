@@ -120,7 +120,7 @@ fn open_owned(path: &Path, uid: u32) -> io::Result<File> {
     if owner != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("appartient à l'uid {owner}, pas à {uid}"),
+            format!("owned by uid {owner}, not {uid}"),
         ));
     }
     Ok(file)

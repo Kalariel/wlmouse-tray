@@ -212,8 +212,8 @@ fn deliver_all(
                 if !warned {
                     warned = true;
                     log(format!(
-                        "wlmouse-tray : impossible d'afficher la notification de batterie \
-                         faible ({e}) ; les suivantes seront ignorées sans message"
+                        "wlmouse-tray: cannot show the low battery notification \
+                         ({e}); later failures will be ignored silently"
                     ));
                 }
             }
@@ -469,7 +469,7 @@ mod tests {
                 if n <= 2 {
                     Ok(n * 10)
                 } else {
-                    Err(format!("échec {n}"))
+                    Err(format!("failure {n}"))
                 }
             },
             &mut |msg| logs.push(msg),
@@ -484,7 +484,7 @@ mod tests {
             ]
         );
         assert_eq!(logs.len(), 1);
-        assert!(logs[0].contains("échec 3"), "{logs:?}");
+        assert!(logs[0].contains("failure 3"), "{logs:?}");
     }
 
     #[test]
