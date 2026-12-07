@@ -1,14 +1,14 @@
 # systemd user unit: starts wlmouse-tray with the graphical session.
 # Install: see "Installation" in README.md (no root needed).
 [Unit]
-Description=Batterie de la souris WLMOUSE Beast Max dans la zone de notification
+Description=WLMOUSE Beast Max mouse battery in the system tray
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=simple
 ExecStart=%h/.cargo/bin/wlmouse-tray
-# "Quitter" in the menu exits with success: no restart then.
+# "Quit" ("Quitter") in the menu exits with success: no restart then.
 Restart=on-failure
 RestartSec=5s
 
