@@ -5,8 +5,8 @@ dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 L'icône affiche directement le pourcentage, colorée selon le niveau,
 entourée d'un cadre doré pendant la charge, avec un « zz » quand la souris est en veille.
 
-**État : en développement.** L'icône de notification et la lecture
-périodique de la batterie fonctionnent. Sans option, l'icône affiche encore un
+**État : en développement.** L'icône de notification et le suivi de la
+batterie fonctionnent. Sans option, l'icône affiche encore un
 niveau inconnu : la lecture de la vraie souris n'est activée qu'avec
 `--hidraw` (expérimental, voir plus bas).
 
@@ -39,15 +39,30 @@ Menu → « Quitter » pour arrêter.
 
 Le mode `--simulado` branche le vrai code de lecture de la batterie sur la souris
 simulée de `wlmouse-core`, dont l'état change toutes les 2 secondes (82 %,
-60 % en charge, 15 %, en veille, débranché, 100 % en charge) :
+60 % en charge, 15 %, en veille, débranché, 100 % en charge) et qui le
+notifie comme la vraie souris :
 
 ```sh
 cargo run --release -- --simulado
 ```
 
-`--hidraw` lit la vraie souris toutes les 30 secondes (câble préféré au
-récepteur). Expérimental : il n'y a pas encore de verrou partagé avec le
-configurateur `wlmouse-app`, éviter de lancer les deux en même temps.
+`--hidraw` suit la vraie souris (câble préféré au récepteur ; le
+changement est détecté en 2 secondes). Il écoute passivement les
+notifications de la souris (batterie, veille, profil, DPI), sans gêner les
+autres programmes, et ne l'interroge qu'au démarrage, au réveil, et après
+5 minutes sans nouvelle de la batterie (toutes les 30 secondes si la souris
+n'a pas d'interface de notifications). Aucune commande n'est envoyée tant
+qu'un processus `wlmouse-app` tourne. Expérimental : il n'y a pas encore de
+verrou partagé avec le configurateur.
+
+Pour voir les notifications brutes et les lectures sur la sortie d'erreur :
+
+```sh
+WLMOUSE_TRAY_DEBUG=1 cargo run --release -- --hidraw
+```
+
+Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
+par l'utilisateur (règle udev, par exemple via le groupe `users`).
 
 ## Licence
 

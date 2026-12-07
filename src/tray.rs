@@ -13,6 +13,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Icon, Status, ToolTip};
 
 use crate::icon::{self, IconState};
+use crate::vendor_events::MouseInfo;
 
 /// Name shown as the item title and in the tooltip / menu.
 pub const DEVICE_NAME: &str = "Beast Max";
@@ -22,11 +23,14 @@ pub const DEVICE_NAME: &str = "Beast Max";
 /// so several sizes keep the digits crisp instead of being rescaled.
 pub const ICON_SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
 
-/// Everything the tray displays. The device worker will build one of these
-/// per poll; new fields (profile, DPI, polling rate...) go here.
+/// Everything the tray displays. The device worker builds one of these per
+/// poll or event; new fields (polling rate...) go here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrayState {
     pub device: IconState,
+    /// Profile / DPI stage as notified by the mouse. Not shown yet (future
+    /// menu).
+    pub info: MouseInfo,
 }
 
 impl TrayState {
@@ -37,6 +41,7 @@ impl TrayState {
             charging: false,
             asleep: false,
         },
+        info: MouseInfo::NONE,
     };
 
     /// Short French description of the state, without the device name
@@ -238,6 +243,7 @@ mod tests {
                 charging,
                 asleep,
             },
+            info: MouseInfo::NONE,
         }
     }
 
@@ -260,7 +266,8 @@ mod tests {
         );
         assert_eq!(
             TrayState {
-                device: IconState::Disconnected
+                device: IconState::Disconnected,
+                info: MouseInfo::NONE,
             }
             .summary(),
             "souris non détectée"
@@ -284,7 +291,8 @@ mod tests {
         assert!(!present(Some(5), true, false).needs_attention());
         assert!(!present(None, false, false).needs_attention());
         assert!(!TrayState {
-            device: IconState::Disconnected
+            device: IconState::Disconnected,
+            info: MouseInfo::NONE,
         }
         .needs_attention());
     }

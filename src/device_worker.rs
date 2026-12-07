@@ -1,67 +1,143 @@
-//! Background thread reading the battery through `wlmouse-core` and pushing
+//! Background thread following the mouse through `wlmouse-core` and pushing
 //! [`TrayState`] updates to the tray.
 //!
 //! The pieces are split so that the state logic is testable without I/O:
 //!
-//! - [`Connector`] finds and opens the mouse. [`RealMouse`] goes through
-//!   `/dev/hidrawN`; [`SimulatedMouse`] wraps `wlmouse_core`'s
+//! - [`Connector`] finds the mouse ([`Connector::find`], a cheap sysfs scan),
+//!   opens its command interface for one poll ([`Connector::open`]) and its
+//!   passive event interface ([`Connector::listen`]). [`RealMouse`] goes
+//!   through `/dev/hidrawN`; [`SimulatedMouse`] wraps `wlmouse_core`'s
 //!   [`MouseSimulado`], which implements the same `Transport` trait as the
-//!   real hidraw node, so both yield a plain [`Device`].
-//! - [`poll_once`] does one open → `bateria()` → close cycle and classifies
-//!   the outcome as a [`Poll`].
+//!   real hidraw node, plus a scripted event queue.
+//! - [`poll_at`] does one open → `bateria()` → close cycle and classifies the
+//!   outcome as a [`Poll`]; [`crate::vendor_events::decode`] turns an event
+//!   report into the same [`Poll`] terms.
 //! - [`next_state`] is the pure transition `(previous state, poll) → state`.
 //! - [`Worker`] runs the loop on its own thread and stops promptly when asked.
 //!
-//! The device is never kept open between polls: the official configurator
-//! (`wlmouse-app`) talks over the same feature report, which has no sequence
-//! number, so holding it would only widen the window for collisions.
+//! # Listening first, polling as a fallback
+//!
+//! The mouse notifies battery, sleep and profile/DPI changes on its vendor
+//! event interface (input report ID 4). Input reports are copied to every
+//! open handle, so listening is passive and safe next to `wlmouse-app`.
+//! Commands are not: the feature report has no sequence number. So one
+//! thread does both, in a single loop per device ("session"):
+//!
+//! - poll once when the device is found, then only when no battery event
+//!   arrived for [`Timing::fallback`] (5 min), or shortly after the mouse
+//!   wakes up ([`Timing::wake`]);
+//! - in between, a timed read on the event node, in slices of [`STOP_SLICE`]
+//!   so that [`Worker::stop`] stays prompt;
+//! - every [`Timing::rediscover`], re-run discovery: if it now picks another
+//!   interface (cable plugged in next to the receiver) or nothing, the
+//!   session ends and the loop starts over.
+//!
+//! One thread rather than listener + poller threads: both feed the same
+//! state and the poll schedule depends on the events, so a single owner
+//! avoids locking and ordering questions, at the cost of a 250 ms slice.
+//!
+//! Without an event interface (or once reading it failed) the session falls
+//! back to polling every [`Timing::poll`] (30 s), as before.
+//!
+//! The command interface is never kept open between polls, and no command is
+//! sent while a `wlmouse-app` process is running.
 
+use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wlmouse_core::device::{Device, Erro, Res, Tempos};
+use wlmouse_core::entrada::{self, Leitor};
 use wlmouse_core::protocol::Frame;
 use wlmouse_core::simulado::MouseSimulado;
 use wlmouse_core::transport::{self, Ligacao, Transport};
 
 use crate::icon::IconState;
 use crate::tray::{TrayHandle, TrayState};
+use crate::vendor_events::{self, Event, MouseInfo};
 
-/// Delay between two battery reads while the mouse is found.
-// TODO(config): read from the config file.
-pub const POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Environment variable enabling the debug log on stderr (raw event reports,
+/// poll results, sessions). Any non-empty value other than `0`.
+pub const DEBUG_ENV: &str = "WLMOUSE_TRAY_DEBUG";
 
-/// Delay between two discovery attempts while no mouse is found. Discovery
-/// only scans `/sys/class/hidraw`, so this stays cheap.
-pub const DISCOVERY_RETRY: Duration = Duration::from_secs(1);
+/// Name of the official configurator's process: no command is sent to the
+/// mouse while it runs.
+pub const APP_PROCESS: &str = "wlmouse-app";
+
+/// Longest blocking read on the event node, i.e. the worst-case delay of
+/// [`Worker::stop`] while listening.
+pub const STOP_SLICE: Duration = Duration::from_millis(250);
+
+/// Hint appended to permission errors on the hidraw nodes.
+const PERMISSION_HINT: &str = "vérifier la règle udev des nœuds /dev/hidraw* \
+     de la souris et l'appartenance au groupe « users »";
+
+fn debug_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+fn debug_clock() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// `eprintln!` when [`DEBUG_ENV`] is set, prefixed with seconds since start.
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        if debug_enabled() {
+            eprintln!("wlmouse-tray [{:9.3}] {}", debug_clock(), format_args!($($arg)*));
+        }
+    };
+}
 
 /// Loop delays of a [`Worker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
-    /// After a poll that found the device (awake, asleep or failing).
+    /// Between two polls when there is no event interface to listen to, and
+    /// after a poll that failed.
     pub poll: Duration,
-    /// After a poll that found no device.
+    /// While listening: poll when no battery event arrived for this long.
+    pub fallback: Duration,
+    /// Between two discovery attempts while no mouse is found. Discovery
+    /// only scans `/sys/class/hidraw`, so this stays cheap.
     pub retry: Duration,
+    /// While a device is in use: how often to check that discovery still
+    /// picks it (cable plugged in or pulled out, receiver removed...).
+    pub rediscover: Duration,
+    /// Poll this long after the mouse reports waking up, to refresh the
+    /// level and charging flag (unless a battery event comes first).
+    pub wake: Duration,
 }
 
 impl Timing {
+    // TODO(config): read from the config file.
     pub const DEFAULT: Timing = Timing {
-        poll: POLL_INTERVAL,
-        retry: DISCOVERY_RETRY,
+        poll: Duration::from_secs(30),
+        fallback: Duration::from_secs(5 * 60),
+        retry: Duration::from_secs(1),
+        rediscover: Duration::from_secs(2),
+        wake: Duration::from_secs(1),
     };
 }
 
-/// Outcome of one poll.
+/// Something learnt about the mouse: the outcome of one poll, or a decoded
+/// event (see [`Event::reading`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Poll {
-    /// The mouse answered.
+    /// The mouse answered, or sent a battery event.
     Battery { level: u8, charging: bool },
-    /// The receiver answered but the mouse did not (`A0`): it is asleep.
+    /// The receiver answered but the mouse did not (`A0`), or the mouse
+    /// announced it is going to sleep.
     Asleep,
+    /// Event only: the mouse is connected / awake again. Battery unknown
+    /// until the next reading.
+    Woke,
     /// No receiver / cable found, or it went away during the command.
     Absent,
     /// Anything else (refused command, I/O or permission error...). Treated
@@ -69,9 +145,22 @@ pub enum Poll {
     Failed(String),
 }
 
+impl Poll {
+    /// Whether this is an actual answer from the mouse (vs absent / failed).
+    fn answered(&self) -> bool {
+        matches!(self, Poll::Battery { .. } | Poll::Asleep | Poll::Woke)
+    }
+}
+
 /// Pure state transition: what the tray should show after `poll`, given
 /// what it showed before.
 pub fn next_state(prev: TrayState, poll: &Poll) -> TrayState {
+    let (prev_level, prev_charging) = match prev.device {
+        IconState::Present {
+            level, charging, ..
+        } => (level, charging),
+        IconState::Disconnected => (None, false),
+    };
     let device = match *poll {
         Poll::Battery { level, charging } => IconState::Present {
             level: Some(level.min(100)),
@@ -81,17 +170,25 @@ pub fn next_state(prev: TrayState, poll: &Poll) -> TrayState {
         Poll::Asleep => IconState::Present {
             // Keep the last level read; a sleeping mouse is not charging
             // (on the cable it does not sleep).
-            level: match prev.device {
-                IconState::Present { level, .. } => level,
-                IconState::Disconnected => None,
-            },
+            level: prev_level,
             charging: false,
             asleep: true,
         },
-        Poll::Absent => IconState::Disconnected,
+        Poll::Woke => IconState::Present {
+            level: prev_level,
+            charging: prev_charging,
+            asleep: false,
+        },
+        Poll::Absent => {
+            // Profile / DPI may change while away.
+            return TrayState {
+                device: IconState::Disconnected,
+                info: MouseInfo::NONE,
+            };
+        }
         Poll::Failed(_) => prev.device,
     };
-    TrayState { device }
+    TrayState { device, ..prev }
 }
 
 /// Maps the result of `Device::bateria()` to a [`Poll`].
@@ -104,32 +201,129 @@ pub fn classify(result: Res<(u8, bool)>) -> Poll {
     }
 }
 
-/// How the worker reaches the mouse.
-pub trait Connector: Send + 'static {
-    /// Looks for the mouse and opens it. `Ok(None)` when nothing is plugged
-    /// in. The returned device is dropped (closed) right after the poll.
-    fn connect(&mut self) -> io::Result<Option<Device>>;
-}
-
-/// The real mouse, through its vendor command interface on `/dev/hidrawN`
-/// (cable preferred over the receiver, as `transport::procurar` sorts them).
-pub struct RealMouse;
-
-impl Connector for RealMouse {
-    fn connect(&mut self) -> io::Result<Option<Device>> {
-        let Some(found) = transport::procurar().into_iter().next() else {
-            return Ok(None);
-        };
-        Device::open(&found.caminho, found.ligacao).map(Some)
+/// French message for an error opening one of the mouse's nodes, with a
+/// hint when it is a permission problem.
+fn open_error(what: &str, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        format!("ouverture de {what} : {e} ({PERMISSION_HINT})")
+    } else {
+        format!("ouverture de {what} : {e}")
     }
 }
 
-/// `wlmouse_core`'s simulated mouse, plus an "unplugged" switch the
-/// simulator itself does not have. Clones share the same mouse and switch.
+/// The interface discovery picked: the worker keeps using it as long as
+/// discovery keeps picking it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// Command interface (`/dev/hidrawN` for the real mouse).
+    pub path: PathBuf,
+    pub link: Ligacao,
+}
+
+/// A passive source of input reports (the vendor event interface).
+pub trait EventSource: Send {
+    /// Waits up to `timeout` for one input report and copies it into `buf`.
+    /// `Ok(None)` when nothing came in time; an error (`BrokenPipe` once the
+    /// device is gone) means this source is dead.
+    fn read(&mut self, timeout: Duration, buf: &mut [u8]) -> io::Result<Option<usize>>;
+}
+
+impl EventSource for Leitor {
+    fn read(&mut self, timeout: Duration, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.ler(timeout, buf)
+    }
+}
+
+/// How the worker reaches the mouse.
+pub trait Connector: Send + 'static {
+    /// Looks for the mouse without opening anything. `None` when nothing is
+    /// plugged in.
+    fn find(&mut self) -> Option<Found>;
+
+    /// Opens the command interface found by [`Connector::find`]. The device
+    /// is dropped (closed) right after the poll.
+    fn open(&mut self, found: &Found) -> io::Result<Device>;
+
+    /// Opens the passive event interface of the same device. `Ok(None)` when
+    /// it has none: the worker then polls regularly instead.
+    fn listen(&mut self, found: &Found) -> io::Result<Option<Box<dyn EventSource>>>;
+
+    /// Whether another program owns the command channel right now, in which
+    /// case no command is sent (listening goes on).
+    fn busy(&mut self) -> bool;
+}
+
+/// The real mouse, through its vendor interfaces on `/dev/hidrawN` (cable
+/// preferred over the receiver, as `transport::procurar` sorts them).
+pub struct RealMouse;
+
+impl Connector for RealMouse {
+    fn find(&mut self) -> Option<Found> {
+        transport::procurar().into_iter().next().map(|a| Found {
+            path: a.caminho,
+            link: a.ligacao,
+        })
+    }
+
+    fn open(&mut self, found: &Found) -> io::Result<Device> {
+        Device::open(&found.path, found.link)
+    }
+
+    fn listen(&mut self, found: &Found) -> io::Result<Option<Box<dyn EventSource>>> {
+        let Some(events) = entrada::procurar(&found.path).eventos else {
+            debug!(
+                "pas d'interface d'événements à côté de {}",
+                found.path.display()
+            );
+            return Ok(None);
+        };
+        debug!("écoute des événements sur {}", events.display());
+        let reader = Leitor::open(&events)?;
+        Ok(Some(Box::new(reader)))
+    }
+
+    fn busy(&mut self) -> bool {
+        process_running(Path::new("/proc"), APP_PROCESS)
+    }
+}
+
+/// Whether a process whose `comm` is `name` shows up under `proc_dir`
+/// (`/proc`). `comm` is truncated to 15 bytes by the kernel.
+pub fn process_running(proc_dir: &Path, name: &str) -> bool {
+    let Ok(entries) = fs::read_dir(proc_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .any(|e| {
+            fs::read_to_string(e.path().join("comm"))
+                .is_ok_and(|comm| comm.trim_end_matches('\n') == name)
+        })
+}
+
+/// Reports queued by [`SimulatedMouse::emit`], shared with its listeners.
+#[derive(Default)]
+struct EventQueue {
+    reports: Mutex<Vec<Vec<u8>>>,
+    ready: Condvar,
+}
+
+/// `wlmouse_core`'s simulated mouse, plus what the simulator itself does
+/// not have: an "unplugged" switch, a link type, an optional event
+/// interface and a "wlmouse-app is running" switch. Clones share all of it.
 #[derive(Clone)]
 pub struct SimulatedMouse {
     pub mouse: MouseSimulado,
     plugged: Arc<AtomicBool>,
+    link: Arc<Mutex<Ligacao>>,
+    busy: Arc<AtomicBool>,
+    /// `None`: no event interface, the worker polls.
+    events: Option<Arc<EventQueue>>,
     /// Overrides the retry delays of the opened [`Device`] (tests use short
     /// ones so "asleep" does not cost half a second).
     pub tempos: Option<Tempos>,
@@ -142,90 +336,187 @@ impl Default for SimulatedMouse {
 }
 
 impl SimulatedMouse {
-    /// A plugged-in simulated mouse (82 %, not charging, awake).
+    /// A plugged-in simulated mouse (82 %, not charging, awake) on the
+    /// receiver, without event interface.
     pub fn new() -> Self {
         SimulatedMouse {
             mouse: MouseSimulado::new(),
             plugged: Arc::new(AtomicBool::new(true)),
+            link: Arc::new(Mutex::new(Ligacao::Receptor8k)),
+            busy: Arc::new(AtomicBool::new(false)),
+            events: None,
             tempos: None,
         }
     }
 
-    /// Plugs or unplugs the simulated receiver. While unplugged, discovery
-    /// finds nothing and an already open device fails like a removed one.
-    pub fn set_plugged(&self, plugged: bool) {
-        self.plugged.store(plugged, Ordering::SeqCst);
+    /// Same, with an event interface fed by [`SimulatedMouse::emit`].
+    pub fn with_events() -> Self {
+        SimulatedMouse {
+            events: Some(Arc::default()),
+            ..Self::new()
+        }
     }
 
-    /// Sets what the simulated mouse reports.
+    /// Plugs or unplugs the simulated mouse. While unplugged, discovery
+    /// finds nothing, an already open device fails like a removed one and
+    /// the event interface reports a hang-up.
+    pub fn set_plugged(&self, plugged: bool) {
+        self.plugged.store(plugged, Ordering::SeqCst);
+        if let Some(q) = &self.events {
+            if !plugged {
+                lock(&q.reports).clear();
+            }
+            q.ready.notify_all();
+        }
+    }
+
+    /// Switches between receiver and cable: discovery then picks another
+    /// interface, like plugging the cable next to the receiver.
+    #[cfg(test)]
+    pub fn set_link(&self, link: Ligacao) {
+        *lock(&self.link) = link;
+    }
+
+    /// Pretends `wlmouse-app` is running (no commands) or not.
+    #[cfg(test)]
+    pub fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
+    }
+
+    /// Sets what the simulated mouse answers to commands.
     pub fn set_battery(&self, level: u8, charging: bool, asleep: bool) {
-        let mut st = self.mouse.st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock(&self.mouse.st);
         st.bateria = (level, charging);
         st.dormindo = asleep;
     }
+
+    /// Queues an input report on the event interface. Dropped when there is
+    /// no event interface or the mouse is unplugged.
+    pub fn emit(&self, report: &[u8]) {
+        if let Some(q) = &self.events {
+            if self.plugged.load(Ordering::SeqCst) {
+                lock(&q.reports).push(report.to_vec());
+                q.ready.notify_all();
+            }
+        }
+    }
+
+    fn check_plugged(&self) -> io::Result<()> {
+        if self.plugged.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "souris simulée débranchée",
+            ))
+        }
+    }
+}
+
+/// Locks, ignoring poisoning (the data stays consistent: plain values).
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Connector for SimulatedMouse {
-    fn connect(&mut self) -> io::Result<Option<Device>> {
-        if !self.plugged.load(Ordering::SeqCst) {
-            return Ok(None);
+    fn find(&mut self) -> Option<Found> {
+        let link = *lock(&self.link);
+        self.plugged.load(Ordering::SeqCst).then(|| Found {
+            path: PathBuf::from(format!("simulado/{}", link.nome())),
+            link,
+        })
+    }
+
+    fn open(&mut self, found: &Found) -> io::Result<Device> {
+        if self.find().as_ref() != Some(found) {
+            return Err(io::ErrorKind::NotFound.into());
         }
-        let link = SimulatedLink {
-            mouse: self.mouse.clone(),
-            plugged: Arc::clone(&self.plugged),
-        };
-        let mut device = Device::new(Box::new(link), Ligacao::Receptor8k);
+        let link = SimulatedLink { sim: self.clone() };
+        let mut device = Device::new(Box::new(link), found.link);
         if let Some(tempos) = self.tempos {
             device.tempos = tempos;
         }
-        Ok(Some(device))
+        Ok(device)
+    }
+
+    fn listen(&mut self, found: &Found) -> io::Result<Option<Box<dyn EventSource>>> {
+        if self.find().as_ref() != Some(found) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(self
+            .events
+            .is_some()
+            .then(|| Box::new(SimulatedEvents { sim: self.clone() }) as Box<dyn EventSource>))
+    }
+
+    fn busy(&mut self) -> bool {
+        self.busy.load(Ordering::SeqCst)
     }
 }
 
 /// Transport of an opened [`SimulatedMouse`]: fails with `BrokenPipe` (what
 /// the real hidraw transport reports on ENODEV) once unplugged.
 struct SimulatedLink {
-    mouse: MouseSimulado,
-    plugged: Arc<AtomicBool>,
-}
-
-impl SimulatedLink {
-    fn check(&self) -> io::Result<()> {
-        if self.plugged.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "receptor simulé débranché",
-            ))
-        }
-    }
+    sim: SimulatedMouse,
 }
 
 impl Transport for SimulatedLink {
     fn set_feature(&mut self, f: &Frame) -> io::Result<()> {
-        self.check()?;
-        self.mouse.set_feature(f)
+        self.sim.check_plugged()?;
+        self.sim.mouse.set_feature(f)
     }
 
     fn get_feature(&mut self) -> io::Result<Vec<u8>> {
-        self.check()?;
-        self.mouse.get_feature()
+        self.sim.check_plugged()?;
+        self.sim.mouse.get_feature()
     }
 
     fn describe(&self) -> String {
-        self.mouse.describe()
+        self.sim.mouse.describe()
     }
 }
 
-/// One poll: discover and open, read the battery once, close.
-pub fn poll_once(connector: &mut dyn Connector) -> Poll {
-    let mut device = match connector.connect() {
-        Ok(Some(device)) => device,
-        // Nothing found, or the node vanished between discovery and open.
-        Ok(None) => return Poll::Absent,
+/// Event interface of a [`SimulatedMouse`].
+struct SimulatedEvents {
+    sim: SimulatedMouse,
+}
+
+impl EventSource for SimulatedEvents {
+    fn read(&mut self, timeout: Duration, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let Some(q) = &self.sim.events else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + timeout;
+        let mut reports = lock(&q.reports);
+        loop {
+            self.sim.check_plugged()?;
+            if !reports.is_empty() {
+                let report = reports.remove(0);
+                let n = report.len().min(buf.len());
+                buf[..n].copy_from_slice(&report[..n]);
+                return Ok(Some(n));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            reports = q
+                .ready
+                .wait_timeout(reports, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+/// One poll of the device discovery picked: open, read the battery once,
+/// close.
+pub fn poll_at(connector: &mut dyn Connector, found: &Found) -> Poll {
+    let mut device = match connector.open(found) {
+        Ok(device) => device,
+        // The node vanished between discovery and open.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Poll::Absent,
-        Err(e) => return Poll::Failed(format!("ouverture de la souris : {e}")),
+        Err(e) => return Poll::Failed(open_error("la souris", &e)),
     };
     let result = device.bateria();
     drop(device);
@@ -257,8 +548,8 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Starts polling at once. `initial` is what the sink currently shows:
-    /// only changes are pushed.
+    /// Starts at once. `initial` is what the sink currently shows: only
+    /// changes are pushed.
     pub fn spawn(
         connector: impl Connector,
         sink: impl StateSink,
@@ -268,12 +559,23 @@ impl Worker {
         let (stop, stop_rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("device-worker".to_owned())
-            .spawn(move || run(connector, sink, initial, timing, stop_rx))?;
+            .spawn(move || {
+                let mut run = Run {
+                    connector,
+                    sink,
+                    state: initial,
+                    timing,
+                    stop: stop_rx,
+                    last_error: None,
+                };
+                run.main();
+            })?;
         Ok(Worker { stop, thread })
     }
 
-    /// Asks the worker to stop and waits for it. A poll in progress finishes
-    /// first (at most ~0.5 s, the "asleep" timeout of `wlmouse-core`).
+    /// Asks the worker to stop and waits for it. Takes at most one
+    /// [`STOP_SLICE`] while listening, or the end of a poll in progress (at
+    /// most ~0.5 s, the "asleep" timeout of `wlmouse-core`).
     pub fn stop(self) {
         let _ = self.stop.send(());
         if self.thread.join().is_err() {
@@ -282,64 +584,206 @@ impl Worker {
     }
 }
 
-fn run(
-    mut connector: impl Connector,
-    sink: impl StateSink,
-    initial: TrayState,
+/// Why a loop iteration ends.
+enum Flow {
+    /// Stop requested, Worker dropped, or the sink is gone.
+    Quit,
+    /// Go on. Returned by a session: discovery no longer picks its device,
+    /// start over.
+    Continue,
+}
+
+/// State of the worker thread.
+struct Run<C, S> {
+    connector: C,
+    sink: S,
+    state: TrayState,
     timing: Timing,
     stop: mpsc::Receiver<()>,
-) {
-    let mut state = initial;
-    let mut last_error: Option<String> = None;
-    loop {
-        // TODO(round 6): before touching the device, take an exclusive flock
-        // on $XDG_RUNTIME_DIR/wlmouse.lock (shared with wlmouse-app) for the
-        // duration of the command, and skip the poll entirely (keeping
-        // `state`) while a `wlmouse-app` process is running.
-        let poll = poll_once(&mut connector);
+    /// Last error printed, to report each distinct failure once.
+    last_error: Option<String>,
+}
 
-        // Report each distinct failure once, not every poll.
-        match &poll {
-            Poll::Failed(msg) => {
-                if last_error.as_deref() != Some(msg.as_str()) {
-                    eprintln!("wlmouse-tray : {msg}");
-                    last_error = Some(msg.clone());
+impl<C: Connector, S: StateSink> Run<C, S> {
+    fn main(&mut self) {
+        loop {
+            let flow = match self.connector.find() {
+                Some(found) => self.session(&found),
+                None => {
+                    // Not found: the only case retried every second.
+                    match self.apply(&Poll::Absent) {
+                        Flow::Continue => self.sleep(self.timing.retry),
+                        Flow::Quit => Flow::Quit,
+                    }
                 }
-            }
-            _ => last_error = None,
-        }
-
-        let next = next_state(state, &poll);
-        if next != state {
-            if !sink.push(next) {
+            };
+            if let Flow::Quit = flow {
                 return;
             }
-            state = next;
         }
+    }
 
-        let wait = if poll == Poll::Absent {
-            timing.retry
-        } else {
-            timing.poll
-        };
-        // TODO(round 5): while the mouse is present, listen passively on its
-        // input interface (`wlmouse_core::entrada::procurar(..).eventos`,
-        // `Leitor::open` / `ler`, report ID 4: 0x03 battery [3]=% [4]==1
-        // charging, 0x06 connected/asleep, 0x02 profile, 0x01/0x04 DPI) and
-        // fold those events through `next_state` here, keeping this poll as
-        // a slow fallback. The wait must stay interruptible by `stop`.
-        match stop.recv_timeout(wait) {
-            Err(RecvTimeoutError::Timeout) => {}
-            // Stop requested, or the Worker was dropped.
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+    /// Folds `poll` into the state and pushes it if it changed.
+    fn apply(&mut self, poll: &Poll) -> Flow {
+        if let Poll::Failed(msg) = poll {
+            self.error(msg.clone());
+        } else if poll.answered() {
+            self.last_error = None;
         }
+        let next = next_state(self.state, poll);
+        self.push(next)
+    }
+
+    fn push(&mut self, next: TrayState) -> Flow {
+        if next != self.state {
+            if !self.sink.push(next) {
+                return Flow::Quit;
+            }
+            self.state = next;
+        }
+        Flow::Continue
+    }
+
+    /// Prints `msg` unless it is the last error printed.
+    fn error(&mut self, msg: String) {
+        if self.last_error.as_deref() != Some(msg.as_str()) {
+            eprintln!("wlmouse-tray : {msg}");
+            self.last_error = Some(msg);
+        }
+    }
+
+    /// Waits `wait`, or less if asked to stop.
+    fn sleep(&self, wait: Duration) -> Flow {
+        match self.stop.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => Flow::Continue,
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => Flow::Quit,
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        !matches!(self.stop.try_recv(), Err(TryRecvError::Empty))
+    }
+
+    /// Follows `found` until discovery picks something else.
+    fn session(&mut self, found: &Found) -> Flow {
+        debug!("session : {} ({})", found.path.display(), found.link.nome());
+        let mut events = match self.connector.listen(found) {
+            Ok(events) => events,
+            Err(e) => {
+                self.error(open_error("l'interface d'événements", &e));
+                None
+            }
+        };
+        let mut buf = [0u8; 64];
+        let mut busy_reported = false;
+        let now = Instant::now();
+        let mut next_poll = now;
+        let mut next_find = now + self.timing.rediscover;
+
+        loop {
+            let now = Instant::now();
+            if now >= next_poll {
+                // TODO(round 6): also take an exclusive flock on
+                // $XDG_RUNTIME_DIR/wlmouse.lock (shared with wlmouse-app)
+                // for the duration of the command.
+                if self.connector.busy() {
+                    if !busy_reported {
+                        debug!("{APP_PROCESS} en cours : pas de commande, écoute seule");
+                        busy_reported = true;
+                    }
+                    next_poll = now + self.timing.poll;
+                } else {
+                    busy_reported = false;
+                    let poll = poll_at(&mut self.connector, found);
+                    debug!("lecture : {poll:?}");
+                    let answered = poll.answered();
+                    if poll == Poll::Absent {
+                        // Gone, or about to be: check at once.
+                        next_find = now;
+                    }
+                    if let Flow::Quit = self.apply(&poll) {
+                        return Flow::Quit;
+                    }
+                    next_poll = Instant::now()
+                        + if answered && events.is_some() {
+                            self.timing.fallback
+                        } else {
+                            self.timing.poll
+                        };
+                }
+            }
+
+            if now >= next_find {
+                let current = self.connector.find();
+                if current.as_ref() != Some(found) {
+                    debug!("fin de session, découverte : {current:?}");
+                    return Flow::Continue;
+                }
+                next_find = now + self.timing.rediscover;
+            }
+
+            let timeout = next_poll
+                .min(next_find)
+                .saturating_duration_since(Instant::now());
+            let Some(source) = events.as_mut() else {
+                if let Flow::Quit = self.sleep(timeout) {
+                    return Flow::Quit;
+                }
+                continue;
+            };
+            if self.stop_requested() {
+                return Flow::Quit;
+            }
+            match source.read(timeout.min(STOP_SLICE), &mut buf) {
+                Ok(None) => {}
+                Ok(Some(n)) => {
+                    let report = &buf[..n];
+                    let event = vendor_events::decode(report);
+                    debug!("événement : {} → {event:?}", vendor_events::hex(report));
+                    let Some(event) = event else { continue };
+                    let now = Instant::now();
+                    match event {
+                        Event::Battery { .. } => next_poll = now + self.timing.fallback,
+                        Event::Link { awake: true } => {
+                            next_poll = next_poll.min(now + self.timing.wake);
+                        }
+                        _ => {}
+                    }
+                    if let Flow::Quit = self.event(&event) {
+                        return Flow::Quit;
+                    }
+                }
+                Err(e) => {
+                    // Unplugged (hang-up) or broken: rediscover now; if the
+                    // same device is still picked, carry on by polling.
+                    debug!("interface d'événements perdue : {e}");
+                    events = None;
+                    next_find = Instant::now();
+                    next_poll = next_poll.min(Instant::now() + self.timing.poll);
+                }
+            }
+        }
+    }
+
+    /// Folds a decoded event into the state.
+    fn event(&mut self, event: &Event) -> Flow {
+        if let Some(reading) = event.reading() {
+            return self.apply(&reading);
+        }
+        let mut next = self.state;
+        if next.info.apply(event) {
+            debug!(
+                "profil {:?}, palier DPI {:?}",
+                next.info.profile, next.info.dpi_stage
+            );
+        }
+        self.push(next)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn present(level: Option<u8>, charging: bool, asleep: bool) -> TrayState {
         TrayState {
@@ -348,23 +792,67 @@ mod tests {
                 charging,
                 asleep,
             },
+            info: MouseInfo::NONE,
         }
     }
 
     const DISCONNECTED: TrayState = TrayState {
         device: IconState::Disconnected,
+        info: MouseInfo::NONE,
+    };
+
+    const FAST_TEMPOS: Tempos = Tempos {
+        espera: Duration::from_millis(20),
+        tentativas: 2,
+        intervalo: Duration::from_micros(50),
     };
 
     /// Simulated mouse with short timeouts: "asleep" answers in ~40 ms.
     fn sim() -> SimulatedMouse {
         let mut sim = SimulatedMouse::new();
-        sim.tempos = Some(Tempos {
-            espera: Duration::from_millis(20),
-            tentativas: 2,
-            intervalo: Duration::from_micros(50),
-        });
+        sim.tempos = Some(FAST_TEMPOS);
         sim
     }
+
+    /// Same, with an event interface.
+    fn sim_events() -> SimulatedMouse {
+        let mut sim = SimulatedMouse::with_events();
+        sim.tempos = Some(FAST_TEMPOS);
+        sim
+    }
+
+    /// Find, then poll: what a worker does at the start of a session.
+    fn poll_once(sim: &mut SimulatedMouse) -> Poll {
+        match sim.find() {
+            Some(found) => poll_at(sim, &found),
+            None => Poll::Absent,
+        }
+    }
+
+    fn battery(level: u8, charging: bool) -> Vec<u8> {
+        vec![4, 0x03, 0, level, charging as u8, 0, 0, 0, 0]
+    }
+
+    fn link(awake: bool) -> Vec<u8> {
+        vec![4, 0x06, awake as u8, 0, 0, 0, 0, 0, 0]
+    }
+
+    const FAST: Timing = Timing {
+        poll: Duration::from_millis(10),
+        fallback: Duration::from_millis(10),
+        retry: Duration::from_millis(10),
+        rediscover: Duration::from_millis(10),
+        wake: Duration::from_millis(10),
+    };
+
+    /// Polls only at the start of a session: events must do the rest.
+    const EVENTS_ONLY: Timing = Timing {
+        poll: Duration::from_secs(3600),
+        fallback: Duration::from_secs(3600),
+        retry: Duration::from_millis(10),
+        rediscover: Duration::from_millis(10),
+        wake: Duration::from_secs(3600),
+    };
 
     #[test]
     fn next_state_transitions() {
@@ -416,6 +904,32 @@ mod tests {
     }
 
     #[test]
+    fn next_state_woke_and_info() {
+        // Waking keeps the level, clears asleep.
+        assert_eq!(
+            next_state(present(Some(40), false, true), &Poll::Woke),
+            present(Some(40), false, false)
+        );
+        assert_eq!(
+            next_state(present(Some(40), true, false), &Poll::Woke),
+            present(Some(40), true, false)
+        );
+        assert_eq!(
+            next_state(DISCONNECTED, &Poll::Woke),
+            present(None, false, false)
+        );
+        // Profile / DPI survive readings, not a disconnection.
+        let mut with_info = present(Some(40), false, false);
+        with_info.info = MouseInfo {
+            profile: Some(2),
+            dpi_stage: Some(3),
+        };
+        let after = next_state(with_info, &Poll::Asleep);
+        assert_eq!(after.info, with_info.info);
+        assert_eq!(next_state(with_info, &Poll::Absent), DISCONNECTED);
+    }
+
+    #[test]
     fn classify_maps_driver_errors() {
         assert_eq!(
             classify(Ok((42, false))),
@@ -440,6 +954,36 @@ mod tests {
             )))),
             Poll::Failed(_)
         ));
+    }
+
+    #[test]
+    fn permission_errors_carry_a_hint() {
+        let denied = open_error("x", &io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(
+            denied.contains("udev") && denied.contains("users"),
+            "{denied}"
+        );
+        let other = open_error("x", &io::Error::from(io::ErrorKind::Other));
+        assert!(!other.contains("udev"), "{other}");
+    }
+
+    #[test]
+    fn finds_processes_by_comm() {
+        let dir = std::env::temp_dir().join(format!("wlmouse-tray-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (pid, comm) in [("1", "systemd\n"), ("4242", "wlmouse-app\n")] {
+            fs::create_dir_all(dir.join(pid)).unwrap();
+            fs::write(dir.join(pid).join("comm"), comm).unwrap();
+        }
+        // Not a pid directory: ignored.
+        fs::create_dir_all(dir.join("self")).unwrap();
+        fs::write(dir.join("self").join("comm"), "wlmouse-tray\n").unwrap();
+
+        assert!(process_running(&dir, "wlmouse-app"));
+        assert!(!process_running(&dir, "wlmouse-tray"));
+        assert!(!process_running(&dir, "wlmouse"));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!process_running(&dir, "wlmouse-app"));
     }
 
     #[test]
@@ -475,11 +1019,38 @@ mod tests {
     #[test]
     fn simulated_unplug_during_command_is_absent() {
         let mut sim = sim();
-        let mut device = sim.connect().unwrap().expect("plugged");
+        let found = sim.find().expect("plugged");
+        let mut device = sim.open(&found).unwrap();
         sim.set_plugged(false);
         let poll = classify(device.bateria());
         assert_eq!(poll, Poll::Absent);
-        assert!(sim.connect().unwrap().is_none());
+        assert!(sim.find().is_none());
+        assert_eq!(poll_at(&mut sim, &found), Poll::Absent);
+    }
+
+    #[test]
+    fn simulated_events_hang_up_when_unplugged() {
+        let mut sim = sim_events();
+        let found = sim.find().unwrap();
+        let mut events = sim.listen(&found).unwrap().expect("event interface");
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            events.read(Duration::from_millis(5), &mut buf).unwrap(),
+            None
+        );
+        sim.emit(&battery(50, true));
+        assert_eq!(
+            events.read(Duration::from_secs(1), &mut buf).unwrap(),
+            Some(9)
+        );
+        assert_eq!(buf[..9], battery(50, true)[..]);
+        sim.set_plugged(false);
+        let err = events.read(Duration::from_secs(1), &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        // Without event interface, listening yields nothing.
+        let mut plain = super::tests::sim();
+        let found = plain.find().unwrap();
+        assert!(plain.listen(&found).unwrap().is_none());
     }
 
     /// Receives the next pushed state, failing the test after 5 s.
@@ -492,11 +1063,7 @@ mod tests {
     fn worker_pushes_changes_and_reconnects() {
         let sim = sim();
         let (tx, rx) = mpsc::channel();
-        let timing = Timing {
-            poll: Duration::from_millis(10),
-            retry: Duration::from_millis(10),
-        };
-        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, timing).unwrap();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, FAST).unwrap();
 
         assert_eq!(recv(&rx), present(Some(82), false, false));
         sim.set_battery(82, false, true);
@@ -515,29 +1082,129 @@ mod tests {
     }
 
     #[test]
-    fn worker_stops_promptly_during_a_long_wait() {
+    fn worker_follows_events_without_polling() {
+        let sim = sim_events();
         let (tx, rx) = mpsc::channel();
-        let timing = Timing {
-            poll: Duration::from_secs(3600),
-            retry: Duration::from_secs(3600),
-        };
-        let worker = Worker::spawn(sim(), tx, TrayState::UNKNOWN, timing).unwrap();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        // The poll at the start of the session.
         assert_eq!(recv(&rx), present(Some(82), false, false));
 
-        let t0 = Instant::now();
+        // Commands would now answer something else: only events count.
+        sim.set_battery(10, false, false);
+        sim.emit(&battery(93, true));
+        assert_eq!(recv(&rx), present(Some(93), true, false));
+        sim.emit(&link(false));
+        assert_eq!(recv(&rx), present(Some(93), false, true));
+        sim.emit(&link(true));
+        assert_eq!(recv(&rx), present(Some(93), false, false));
+
+        // Profile and DPI land in the state; other reports are ignored.
+        sim.emit(&[1, 0xe9, 0]);
+        sim.emit(&[4, 0x02, 2, 0, 0, 0, 0, 0, 0]);
+        let mut expected = present(Some(93), false, false);
+        expected.info.profile = Some(2);
+        assert_eq!(recv(&rx), expected);
+        sim.emit(&[4, 0x01, 3, 0, 0, 0, 0, 0, 0]);
+        expected.info.dpi_stage = Some(3);
+        assert_eq!(recv(&rx), expected);
+
+        // Unplugged: the hang-up ends the session at once.
+        sim.set_plugged(false);
+        assert_eq!(recv(&rx), DISCONNECTED);
+        // Back: a new session polls.
+        sim.set_plugged(true);
+        assert_eq!(recv(&rx), present(Some(10), false, false));
         worker.stop();
-        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn worker_polls_after_wake_and_as_fallback() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            fallback: Duration::from_millis(300),
+            wake: Duration::from_millis(50),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+
+        // Wake-up: state flips at once, then the refresh poll reads 70 %.
+        sim.emit(&link(false));
+        assert_eq!(recv(&rx), present(Some(82), false, true));
+        sim.set_battery(70, true, false);
+        sim.emit(&link(true));
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        assert_eq!(recv(&rx), present(Some(70), true, false));
+
+        // No battery event: the fallback poll comes after `fallback`.
+        sim.set_battery(65, false, false);
+        let t0 = Instant::now();
+        assert_eq!(recv(&rx), present(Some(65), false, false));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            t0.elapsed()
+        );
+        worker.stop();
+    }
+
+    #[test]
+    fn worker_skips_commands_while_the_app_runs() {
+        let sim = sim_events();
+        sim.set_busy(true);
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, FAST).unwrap();
+        // No poll: nothing pushed, but events still go through.
+        thread::sleep(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err());
+        sim.emit(&battery(55, false));
+        assert_eq!(recv(&rx), present(Some(55), false, false));
+        // The app quits: polls resume.
+        sim.set_battery(54, false, false);
+        sim.set_busy(false);
+        assert_eq!(recv(&rx), present(Some(54), false, false));
+        worker.stop();
+    }
+
+    #[test]
+    fn worker_follows_the_link_discovery_picks() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        // Cable plugged in next to the receiver: new session, new poll.
+        sim.set_battery(83, true, false);
+        sim.set_link(Ligacao::Cabo);
+        assert_eq!(recv(&rx), present(Some(83), true, false));
+        worker.stop();
+    }
+
+    #[test]
+    fn worker_stops_promptly_during_a_long_wait() {
+        for sim in [sim(), sim_events()] {
+            let (tx, rx) = mpsc::channel();
+            let timing = Timing {
+                poll: Duration::from_secs(3600),
+                fallback: Duration::from_secs(3600),
+                retry: Duration::from_secs(3600),
+                rediscover: Duration::from_secs(3600),
+                wake: Duration::from_secs(3600),
+            };
+            let worker = Worker::spawn(sim, tx, TrayState::UNKNOWN, timing).unwrap();
+            assert_eq!(recv(&rx), present(Some(82), false, false));
+
+            let t0 = Instant::now();
+            worker.stop();
+            assert!(t0.elapsed() < Duration::from_secs(1));
+        }
     }
 
     #[test]
     fn worker_ends_when_the_sink_is_gone() {
         let sim = sim();
         let (tx, rx) = mpsc::channel();
-        let timing = Timing {
-            poll: Duration::from_millis(10),
-            retry: Duration::from_millis(10),
-        };
-        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, timing).unwrap();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, FAST).unwrap();
         assert_eq!(recv(&rx), present(Some(82), false, false));
         drop(rx);
         // The next change cannot be delivered: the thread returns by itself.

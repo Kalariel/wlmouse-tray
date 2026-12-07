@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::device_worker::{SimulatedMouse, Timing};
 use crate::icon::IconState;
 use crate::tray::TrayState;
+use crate::vendor_events::{self, MouseInfo};
 
 /// Delay between two demo states.
 pub const STEP: Duration = Duration::from_secs(2);
@@ -18,6 +19,7 @@ const fn present(level: Option<u8>, charging: bool, asleep: bool) -> TrayState {
             charging,
             asleep,
         },
+        info: MouseInfo::NONE,
     }
 }
 
@@ -31,6 +33,7 @@ pub const STATES: [TrayState; 8] = [
     present(Some(42), false, true),
     TrayState {
         device: IconState::Disconnected,
+        info: MouseInfo::NONE,
     },
     TrayState::UNKNOWN,
 ];
@@ -54,8 +57,9 @@ const fn sim(plugged: bool, level: u8, charging: bool, asleep: bool) -> SimStep 
 }
 
 /// `--simulado`: changes applied in turn (every [`STEP`]) to the simulated
-/// mouse, looping. The device worker polls it like the real one, so the tray
-/// follows with up to [`SIM_TIMING`] of delay.
+/// mouse, looping. The mouse also notifies them on its simulated event
+/// interface, so the tray follows at once through the same listener as the
+/// real mouse; unplugging and plugging back go through discovery.
 pub const SIM_SCENARIO: [SimStep; 6] = [
     sim(true, 82, false, false),
     sim(true, 60, true, false),
@@ -68,11 +72,21 @@ pub const SIM_SCENARIO: [SimStep; 6] = [
 /// Worker delays for `--simulado`: fast enough to follow the scenario.
 pub const SIM_TIMING: Timing = Timing {
     poll: Duration::from_secs(1),
+    fallback: Duration::from_secs(60),
     retry: Duration::from_secs(1),
+    rediscover: Duration::from_secs(1),
+    wake: Duration::from_millis(300),
 };
 
-/// Applies `step` to the simulated mouse.
+/// Applies `step` to the simulated mouse and notifies it as the real mouse
+/// would: a link event when falling asleep, a battery event otherwise.
 pub fn apply(step: &SimStep, mouse: &SimulatedMouse) {
     mouse.set_battery(step.level, step.charging, step.asleep);
     mouse.set_plugged(step.plugged);
+    let id = vendor_events::REPORT_ID;
+    if step.asleep {
+        mouse.emit(&[id, 0x06, 0, 0, 0, 0, 0, 0, 0]);
+    } else {
+        mouse.emit(&[id, 0x03, 0, step.level, u8::from(step.charging), 0, 0, 0, 0]);
+    }
 }

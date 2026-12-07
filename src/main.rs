@@ -7,6 +7,7 @@ mod events;
 mod icon;
 mod notify;
 mod tray;
+mod vendor_events;
 
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -19,12 +20,15 @@ Usage : wlmouse-tray [--demo | --simulado | --hidraw]
 
   --demo         fait défiler des états fictifs toutes les 2 s
   --simulado     lit une souris simulée dont l'état change toutes les 2 s
-  --hidraw       lit la vraie souris (expérimental : pas encore de verrou
-                 partagé avec wlmouse-app, éviter de lancer les deux)
+  --hidraw       suit la vraie souris (expérimental) : écoute ses
+                 notifications, l'interroge au démarrage puis après 5 min
+                 sans nouvelles ; aucune commande pendant que wlmouse-app
+                 tourne
   -h, --help     affiche cette aide
   -V, --version  affiche la version
 
-Sans option, l'icône affiche un niveau inconnu.";
+Sans option, l'icône affiche un niveau inconnu.
+WLMOUSE_TRAY_DEBUG=1 journalise les notifications brutes sur stderr.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -76,16 +80,14 @@ fn main() -> ExitCode {
         }
     };
 
-    let sim = SimulatedMouse::new();
+    let mut sim = None;
     let worker = match mode {
         Mode::Simulado => {
-            demo::apply(&demo::SIM_SCENARIO[0], &sim);
-            Some(Worker::spawn(
-                sim.clone(),
-                tray.clone(),
-                initial,
-                demo::SIM_TIMING,
-            ))
+            let mouse = SimulatedMouse::with_events();
+            demo::apply(&demo::SIM_SCENARIO[0], &mouse);
+            let worker = Worker::spawn(mouse.clone(), tray.clone(), initial, demo::SIM_TIMING);
+            sim = Some(mouse);
+            Some(worker)
         }
         Mode::Hidraw => Some(Worker::spawn(
             RealMouse,
@@ -112,7 +114,9 @@ fn main() -> ExitCode {
         }
         Mode::Simulado => {
             step = (step + 1) % demo::SIM_SCENARIO.len();
-            demo::apply(&demo::SIM_SCENARIO[step], &sim);
+            if let Some(sim) = &sim {
+                demo::apply(&demo::SIM_SCENARIO[step], sim);
+            }
             true
         }
         Mode::Idle | Mode::Hidraw => true,
