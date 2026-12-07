@@ -36,7 +36,8 @@ la règle udev ci-dessous).
 
 2. Installer le service systemd utilisateur, qui lance le démon avec la
    session graphique (Plasma 6 atteint `graphical-session.target`) et le
-   relance en cas de plantage :
+   relance en cas de plantage. Quitter d'abord toute instance lancée à la
+   main (menu → « Quitter »), sinon deux icônes s'affichent :
 
    ```sh
    mkdir -p ~/.config/systemd/user
@@ -125,12 +126,13 @@ WLMOUSE_TRAY_DEBUG=1 cargo run --release
 
 Une notification de bureau prévient quand la batterie descend à 20 %
 (« Pense à la brancher. »), puis une seconde, critique, à 10 %. Chacune ne
-s'affiche qu'une fois ; elles se réarment quand le niveau repasse au-dessus
-de 25 % ou que la souris se met en charge, pour éviter d'en recevoir une à
-chaque petite variation autour du seuil. Aucune alerte pendant la charge ;
-une souris en veille compte avec son dernier niveau connu. Si le démon
-démarre déjà sous un seuil, l'alerte correspondante s'affiche une fois.
-Les seuils sont fixes pour l'instant.
+s'affiche qu'une fois ; elles se réarment seulement quand le niveau repasse
+au-dessus de 25 %, pour éviter d'en recevoir une à chaque petite variation
+autour du seuil ou à chaque faux contact du câble de charge. Aucune alerte
+pendant la charge ; un niveau lu à 0 % est ignoré (ce n'est pas une vraie
+mesure) ; une souris en veille compte avec son dernier niveau connu. Si le
+démon démarre déjà sous un seuil, l'alerte correspondante s'affiche une
+fois. Les seuils sont fixes pour l'instant.
 
 Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
 par l'utilisateur (voir « Accès à la souris » ci-dessus).

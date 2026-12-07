@@ -4,9 +4,9 @@
 //!
 //! - [`Latch`] is the pure rule "which state deserves a notification": each
 //!   threshold ([`LOW`], then [`CRITICAL`]) fires once on the way down and
-//!   is re-armed only when the level goes back above [`REARM_ABOVE`] or the
-//!   mouse starts charging, so a level jittering around a threshold does not
-//!   spam.
+//!   is re-armed only when the level goes back above [`REARM_ABOVE`], so
+//!   neither a level jittering around a threshold nor a flickering charging
+//!   flag (loose cable) spams.
 //! - [`AlertingSink`] wraps the tray's [`StateSink`]: it runs every state
 //!   pushed by the device worker through the latch and hands any alert to
 //!   the sender thread over a channel, without waiting.
@@ -30,8 +30,9 @@ use crate::tray::{TrayState, DEVICE_NAME};
 pub const LOW: u8 = 20;
 /// Second, critical warning.
 pub const CRITICAL: u8 = 10;
-/// Both warnings are re-armed once the level is strictly above this (or the
-/// mouse charges): the 5-point gap absorbs readings bouncing around [`LOW`].
+/// Both warnings are re-armed once the level is strictly above this: the
+/// 5-point gap absorbs readings bouncing around [`LOW`]. Charging alone does
+/// not re-arm, so a charging flag flickering at a low level stays quiet.
 pub const REARM_ABOVE: u8 = 25;
 
 /// Application name given to the notification server.
@@ -92,9 +93,10 @@ impl Latch {
 
     /// Feeds one state; returns the alert to show, if any.
     ///
-    /// - Unknown level or no mouse: ignored (neither fires nor re-arms).
-    /// - Charging: re-arms both, never fires.
-    /// - Level above [`REARM_ABOVE`]: re-arms both.
+    /// - Unknown level (including a reported 0, never a real reading) or no
+    ///   mouse: ignored (neither fires nor re-arms).
+    /// - Level above [`REARM_ABOVE`], charging or not: re-arms both.
+    /// - Charging otherwise: never fires, re-arms nothing.
     /// - At or below [`CRITICAL`] while armed: fires [`Alert::Critical`] and
     ///   disarms both (no "low" warning after the critical one).
     /// - At or below [`LOW`] while armed: fires [`Alert::Low`].
@@ -110,8 +112,14 @@ impl Latch {
         else {
             return None;
         };
-        if charging || level > REARM_ABOVE {
+        if level == 0 {
+            return None;
+        }
+        if level > REARM_ABOVE {
             *self = Latch::ARMED;
+            return None;
+        }
+        if charging {
             return None;
         }
         if level <= CRITICAL && self.critical {
@@ -323,11 +331,40 @@ mod tests {
     }
 
     #[test]
-    fn charging_never_fires_but_rearms() {
+    fn charging_never_fires_and_rearms_only_above_25() {
         assert_eq!(run(&[charging(5), charging(15)]), [None, None]);
+        // Loose cable: the charging flag flickers at a critical level.
         assert_eq!(
-            run(&[on_battery(9), charging(9), on_battery(9)]),
-            [Some(Alert::Critical(9)), None, Some(Alert::Critical(9))]
+            run(&[
+                on_battery(9),
+                charging(9),
+                on_battery(9),
+                charging(9),
+                on_battery(9),
+            ]),
+            [Some(Alert::Critical(9)), None, None, None, None]
+        );
+        // Charged past 25 %: both warnings fire again on the way down.
+        assert_eq!(
+            run(&[on_battery(9), charging(9), charging(30), on_battery(19)]),
+            [Some(Alert::Critical(9)), None, None, Some(Alert::Low(19))]
+        );
+        // Charging to 25 % exactly is not enough.
+        assert_eq!(
+            run(&[on_battery(19), charging(25), on_battery(19)]),
+            [Some(Alert::Low(19)), None, None]
+        );
+    }
+
+    #[test]
+    fn zero_level_is_ignored() {
+        assert_eq!(
+            run(&[on_battery(0), on_battery(0), on_battery(19)]),
+            [None, None, Some(Alert::Low(19))]
+        );
+        assert_eq!(
+            run(&[on_battery(9), on_battery(0), on_battery(9)]),
+            [Some(Alert::Critical(9)), None, None]
         );
     }
 

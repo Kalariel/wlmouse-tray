@@ -3,7 +3,6 @@
 mod command_lock;
 mod demo;
 mod device_worker;
-mod events;
 mod icon;
 mod notify;
 mod tray;
@@ -140,32 +139,78 @@ fn main() -> ExitCode {
         Mode::Real => true,
     };
     let ticking = matches!(mode, Mode::Demo | Mode::Simulado);
-    wait_for_quit(&quit_rx, ticking, &mut tick);
+    let quit = wait_for_quit(&quit_rx, ticking, &mut tick);
 
     if let Some(worker) = worker {
         worker.stop();
     }
     tray.shutdown();
-    ExitCode::SUCCESS
+    match quit {
+        Quit::Requested => ExitCode::SUCCESS,
+        Quit::TrayGone => {
+            // Not a clean exit: systemd's Restart=on-failure brings it back.
+            eprintln!("wlmouse-tray : l'icône de notification s'est arrêtée");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Why [`wait_for_quit`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quit {
+    /// "Quitter" was picked: the only clean exit.
+    Requested,
+    /// The tray thread is gone (its sender dropped, or it stopped taking
+    /// states).
+    TrayGone,
 }
 
 /// Blocks until "Quitter" is picked or the tray is gone. When `ticking`,
 /// calls `tick` every [`demo::STEP`] meanwhile; `tick` returning `false`
 /// (tray stopped) ends the wait too.
-fn wait_for_quit(quit: &Receiver<()>, ticking: bool, tick: &mut dyn FnMut() -> bool) {
+fn wait_for_quit(quit: &Receiver<()>, ticking: bool, tick: &mut dyn FnMut() -> bool) -> Quit {
     if !ticking {
-        // Ok: "Quitter"; Err: the tray (and its sender) is gone.
-        let _ = quit.recv();
-        return;
+        // Err: the tray (and its sender) is gone.
+        return match quit.recv() {
+            Ok(()) => Quit::Requested,
+            Err(_) => Quit::TrayGone,
+        };
     }
     loop {
         match quit.recv_timeout(demo::STEP) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(()) => return Quit::Requested,
+            Err(RecvTimeoutError::Disconnected) => return Quit::TrayGone,
             Err(RecvTimeoutError::Timeout) => {
                 if !tick() {
-                    return;
+                    return Quit::TrayGone;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quitter_is_a_clean_exit() {
+        for ticking in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(()).unwrap();
+            assert_eq!(wait_for_quit(&rx, ticking, &mut || true), Quit::Requested);
+        }
+    }
+
+    #[test]
+    fn tray_gone_is_a_failure() {
+        for ticking in [false, true] {
+            let (tx, rx) = mpsc::channel::<()>();
+            drop(tx);
+            assert_eq!(wait_for_quit(&rx, ticking, &mut || true), Quit::TrayGone);
+        }
+        // Ticking: the tray refusing a state ends the wait as a failure too.
+        let (_tx, rx) = mpsc::channel::<()>();
+        assert_eq!(wait_for_quit(&rx, true, &mut || false), Quit::TrayGone);
     }
 }

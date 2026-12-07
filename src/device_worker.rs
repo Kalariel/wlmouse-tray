@@ -217,8 +217,15 @@ pub fn level_stale(state: &TrayState) -> bool {
 }
 
 /// Maps the result of `Device::bateria()` to a [`Poll`].
+///
+/// A level of 0 is not a real reading (the mouse reports it e.g. right
+/// after waking, and battery events with 0 are ignored for the same
+/// reason): the mouse answered, so it is awake, but the shown level and
+/// charging flag are kept, as for [`Poll::Woke`]. No 0 % reaches the tray
+/// or the low-battery alerts.
 pub fn classify(result: Res<(u8, bool)>) -> Poll {
     match result {
+        Ok((0, _)) => Poll::Woke,
         Ok((level, charging)) => Poll::Battery { level, charging },
         Err(Erro::MouseAusente) => Poll::Asleep,
         Err(e) if e.desconectou() => Poll::Absent,
@@ -1073,6 +1080,8 @@ mod tests {
                 charging: false
             }
         );
+        // 0 is not a reading: awake, level unchanged.
+        assert_eq!(classify(Ok((0, true))), Poll::Woke);
         assert_eq!(classify(Err(Erro::MouseAusente)), Poll::Asleep);
         assert_eq!(classify(Err(Erro::Desconectado)), Poll::Absent);
         assert_eq!(
