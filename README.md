@@ -2,8 +2,8 @@
 
 Petit démon qui affiche le niveau de batterie d'une souris **WLMOUSE Beast Max**
 dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
-L'icône affiche directement le pourcentage, colorée selon le niveau, avec un
-éclair pendant la charge et un « zz » quand la souris est en veille.
+L'icône affiche directement le pourcentage, colorée selon le niveau,
+entourée d'un cadre doré pendant la charge, avec un « zz » quand la souris est en veille.
 
 ## Crédits
 
