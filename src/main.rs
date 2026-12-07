@@ -1,6 +1,7 @@
 //! wlmouse-tray: battery level of a WLMOUSE Beast Max mouse in the system tray.
 
 mod command_lock;
+mod configurator;
 mod demo;
 mod device_worker;
 mod icon;

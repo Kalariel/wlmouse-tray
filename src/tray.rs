@@ -6,18 +6,21 @@
 //! loop or the device worker) and ksni signals the changed properties to the
 //! tray host. A left click on the icon asks the device worker for a battery
 //! reading ([`TrayHandle::set_remote`]); a right click opens the menu, whose
-//! DPI / profile / polling submenus ask the worker for a change.
+//! DPI / profile / polling submenus ask the worker for a change. When
+//! `wlmouse-app` is in `PATH`, "Ouvrir le configurateur" launches it.
 //!
 //! The menu always shows the published settings, never what was just
 //! picked: the check moves once the mouse has acknowledged the change and
 //! the worker has published it (the host re-reads the menu after a click).
 
+use std::ffi::OsString;
 use std::sync::mpsc::Sender;
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, Status, ToolTip};
 
+use crate::configurator;
 use crate::device_worker::Remote;
 use crate::icon::{self, IconState};
 use crate::mouse_settings::{Change, MouseSettings};
@@ -206,6 +209,8 @@ pub struct BeastTray {
     /// changes picked in the menu. `None` until the worker runs, and in demo
     /// mode: clicks do nothing.
     remote: Option<Remote>,
+    /// `PATH` at startup, searched for `wlmouse-app` at each menu build.
+    path: OsString,
 }
 
 impl BeastTray {
@@ -215,6 +220,24 @@ impl BeastTray {
             state,
             quit,
             remote: None,
+            path: std::env::var_os("PATH").unwrap_or_default(),
+        }
+    }
+
+    /// Launches the configurator at `program`, then asks the worker for a
+    /// reading: it finds the app running, greys the menu at once, and reads
+    /// again (settings included) once the app has quit.
+    fn open_configurator(&self, program: &std::path::Path) {
+        match configurator::launch(program) {
+            Ok(()) => {
+                if let Some(remote) = &self.remote {
+                    remote.refresh();
+                }
+            }
+            Err(e) => eprintln!(
+                "wlmouse-tray : lancement de {} impossible : {e}",
+                program.display()
+            ),
         }
     }
 
@@ -310,8 +333,18 @@ impl ksni::Tray for BeastTray {
             MenuItem::Separator,
         ];
         menu.extend(self.state.menu_choices().map(submenu));
+        if let Some(program) = configurator::find(&self.path) {
+            menu.push(
+                StandardItem {
+                    label: "Ouvrir le configurateur".to_owned(),
+                    icon_name: "configure".to_owned(),
+                    activate: Box::new(move |tray: &mut Self| tray.open_configurator(&program)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         menu.push(MenuItem::Separator);
-        // "Ouvrir le configurateur" goes here (round 3).
         menu.push(
             StandardItem {
                 label: "Quitter".to_owned(),
@@ -604,6 +637,8 @@ mod tests {
     fn menu_layout() {
         let (tx, rx) = mpsc::channel();
         let mut tray = BeastTray::new(with(settings()), tx);
+        // No `wlmouse-app` in `PATH`: no configurator entry.
+        tray.path = OsString::new();
         let menu = tray.menu();
         assert_eq!(menu.len(), 7);
         match &menu[0] {
@@ -676,5 +711,44 @@ mod tests {
             panic!("not a radio group");
         };
         assert_eq!(group.selected, 1);
+    }
+
+    #[test]
+    fn configurator_entry_when_the_app_is_in_path() {
+        use crate::device_worker::{Command, APP_PROCESS};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "wlmouse-tray-menu-configurator-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = dir.join("ran");
+        let app = dir.join(APP_PROCESS);
+        std::fs::write(&app, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, _quit) = mpsc::channel();
+        let mut tray = BeastTray::new(with(settings()), tx);
+        tray.path = dir.clone().into_os_string();
+        let (remote_tx, remote_rx) = mpsc::channel();
+        tray.remote = Some(Remote::new(remote_tx));
+        let menu = tray.menu();
+        assert_eq!(menu.len(), 8);
+        // After the submenus, before the separator and "Quitter".
+        let MenuItem::Standard(item) = &menu[5] else {
+            panic!("unexpected item: {:?}", menu[5]);
+        };
+        assert_eq!(item.label, "Ouvrir le configurateur");
+        assert!(matches!(menu[6], MenuItem::Separator));
+        (item.activate)(&mut tray);
+        let t0 = std::time::Instant::now();
+        while !ran.exists() {
+            assert!(t0.elapsed().as_secs() < 5, "configurator never ran");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The worker is asked to look at once (and grey the menu).
+        assert!(matches!(remote_rx.try_recv(), Ok(Command::Refresh(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
