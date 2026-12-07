@@ -7,6 +7,8 @@ license = "MIT"
 description = "Battery level of a WLMOUSE Beast Max mouse in the KDE Plasma system tray"
 
 [dependencies]
+# Blocking API on the async-io backend: no tokio runtime needed.
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 wlmouse-core = { git = "https://github.com/joaquimoiio/softwares", rev = "80b0faecc799736d4130fcaceb1e6e2a480c809f" }
 
 [dev-dependencies]

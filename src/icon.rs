@@ -105,6 +105,7 @@ impl Pixmap {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // tests only
     pub fn pixel(&self, x: u32, y: u32) -> Rgba {
         let i = ((y * self.width + x) * 4) as usize;
         [
@@ -451,6 +452,7 @@ struct TextLayout {
     glyphs: Vec<(char, i32)>,
     y: i32,
     /// Bounding box of the glyph fills (outline excluded).
+    #[cfg_attr(not(test), allow(dead_code))] // tests only
     bounds: Rect,
     /// Area for the "zz" above the digits.
     band: Option<Rect>,
