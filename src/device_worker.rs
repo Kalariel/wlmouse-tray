@@ -25,7 +25,8 @@
 //!
 //! - poll once when the device is found, then only when no battery event
 //!   arrived for [`Timing::fallback`] (5 min), or shortly after the mouse
-//!   wakes up ([`Timing::wake`]);
+//!   wakes up ([`Timing::wake`]); after [`Timing::poll`] instead when a
+//!   poll found the mouse awake but gave no level (a 0 reading);
 //! - in between, a timed read on the event node, in slices of [`STOP_SLICE`]
 //!   so that [`Worker::stop`] stays prompt;
 //! - every [`Timing::rediscover`], re-run discovery: if it now picks another
@@ -112,8 +113,9 @@ macro_rules! debug {
 /// Loop delays of a [`Worker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
-    /// Between two polls when there is no event interface to listen to, and
-    /// after a poll that failed.
+    /// Between two polls when there is no event interface to listen to,
+    /// after a poll that failed, and after one that found the mouse awake
+    /// without a level.
     pub poll: Duration,
     /// While listening: poll when no battery event arrived for this long.
     pub fallback: Duration,
@@ -795,8 +797,13 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     if let Flow::Quit = self.apply(&poll) {
                         return Flow::Quit;
                     }
+                    // Awake but no level yet (a 0 reading): no link event
+                    // will come to trigger a wake poll, so retry soon rather
+                    // than after `fallback`. Not when asleep: it may stay
+                    // asleep for hours.
+                    let awake_unknown = poll == Poll::Woke && level_stale(&self.state);
                     next_poll = Instant::now()
-                        + if answered && events.is_some() {
+                        + if answered && events.is_some() && !awake_unknown {
                             self.timing.fallback
                         } else {
                             self.timing.poll
@@ -1570,6 +1577,65 @@ mod tests {
             t0.elapsed()
         );
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn worker_polls_soon_when_awake_without_a_level() {
+        let sim = sim_events();
+        // Awake, but the first reading is 0: no level.
+        sim.set_battery(0, false, false);
+        let lock_dir = temp_lock("woke");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            poll: Duration::from_millis(300),
+            ..EVENTS_ONLY
+        };
+        let t0 = Instant::now();
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        while opens.load(Ordering::SeqCst) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "no first poll");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Let the first command finish before changing the answer.
+        thread::sleep(Duration::from_millis(50));
+        sim.set_battery(70, false, false);
+
+        // No link event will come: the next poll is after `poll`, not after
+        // `fallback` (1 h).
+        assert_eq!(recv(&rx), present(Some(70), false, false));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(250),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn worker_keeps_the_fallback_while_asleep() {
+        let sim = sim_events();
+        sim.set_battery(82, false, true);
+        let lock_dir = temp_lock("asleep");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            poll: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(None, false, true));
+
+        // Level unknown too, but asleep: no poll before `fallback` (1 h).
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(rx.try_recv().is_err());
         worker.stop();
         fs::remove_dir_all(&lock_dir.0).unwrap();
     }
