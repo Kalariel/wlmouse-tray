@@ -1,0 +1,24 @@
+# wlmouse-tray
+
+Petit démon qui affiche le niveau de batterie d'une souris **WLMOUSE Beast Max**
+dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
+L'icône affiche directement le pourcentage, colorée selon le niveau, avec un
+éclair pendant la charge et un « zz » quand la souris est en veille.
+
+## Crédits
+
+La communication avec la souris repose sur la crate `wlmouse-core` du dépôt
+[joaquimoiio/softwares](https://github.com/joaquimoiio/softwares) (licence MIT),
+utilisée comme dépendance git épinglée sur un commit précis.
+
+## Compilation
+
+```sh
+cargo build --release
+```
+
+Le binaire se trouve ensuite dans `target/release/wlmouse-tray`.
+
+## Licence
+
+MIT

@@ -1,0 +1,12 @@
+[package]
+name = "wlmouse-tray"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Battery level of a WLMOUSE Beast Max mouse in the KDE Plasma system tray"
+
+[dependencies]
+wlmouse-core = { git = "https://github.com/joaquimoiio/softwares", rev = "80b0faecc799736d4130fcaceb1e6e2a480c809f" }
+
+[dev-dependencies]
+png = "0.17"
