@@ -8,8 +8,8 @@ in the system tray (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 - The icon shows the percentage directly, colored according to the level.
 - A gold frame surrounds it while charging, and a "zz" is shown when the
   mouse is asleep.
-- Desktop notifications warn when the battery drops to 20 %, then to
-  10 %; they re-arm once the level is back above 25 %.
+- Desktop notifications warn when the battery drops to 20%, then to
+  10%; they re-arm once the level is back above 25%.
 - Left-clicking the icon re-reads the battery right away; right-clicking
   opens the menu, which lets you change the DPI stage, the profile and the
   polling rate, and launch the official configurator if it is installed.
@@ -216,21 +216,25 @@ A missing file means `auto`; an invalid value also falls back to `auto`,
 with a warning in the journal. If the file cannot be written, the choice
 still applies until the daemon stops (the journal says so).
 
-Under the systemd service, the daemon inherits the user manager's
-environment, which normally includes the session's `LANG`
-(`systemctl --user show-environment` shows it). To force a language for
-"Auto" only for the daemon, run `systemctl --user edit wlmouse-tray`, then
-in the `[Service]` section: `Environment=LC_MESSAGES=en_US.UTF-8` (or
-`fr_FR.UTF-8`), and restart the service.
+The submenu is the way to force a language: the choice holds whatever the
+environment says. "Auto" follows the environment the daemon runs in; under
+the systemd service, that is the user manager's, which normally includes
+the session's `LANG` and, on GNOME or Ubuntu, a `LANGUAGE` such as `fr:en`
+(`systemctl --user show-environment` shows them). To change what "Auto"
+picks for the daemon alone, run `systemctl --user edit wlmouse-tray`, then
+in the `[Service]` section: `Environment=LANGUAGE=en` (or `fr`), and
+restart the service. Setting only `LC_MESSAGES` is not enough when the
+manager exports `LANGUAGE`, which takes precedence; `Environment=LC_ALL=C`
+forces English whatever the rest says.
 
 ### Low battery alerts
 
-A desktop notification warns when the battery drops to 20 % ("Beast Max
+A desktop notification warns when the battery drops to 20% ("Beast Max
 mouse: 20%", "Remember to plug it in."), then a second, critical one at
-10 % ("Battery almost empty: plug it in now."). Each is shown only once; they
-re-arm only when the level goes back above 25 %, to avoid getting one on
+10% ("Battery almost empty: plug it in now."). Each is shown only once; they
+re-arm only when the level goes back above 25%, to avoid getting one on
 every small fluctuation around the threshold or every loose contact of the
-charging cable. No alert while charging; a level read as 0 % is ignored
+charging cable. No alert while charging; a level read as 0% is ignored
 (it is not a real measurement); a sleeping mouse counts with its last
 known level. If the daemon starts already below a threshold, the
 corresponding alert is shown once. The thresholds are fixed for now.
@@ -241,19 +245,19 @@ The mouse's `/dev/hidraw*` nodes must be readable and writable by the user
 ## Demo
 
 To see the icon, tooltip and menu without a mouse, demo mode cycles
-through fake states every 2 seconds (78 %, 42 % charging, 15 %, 5 %,
-100 % charging, 42 % asleep, mouse not detected, unknown level):
+through fake states every 2 seconds (78%, 42% charging, 15%, 5%,
+100% charging, 42% asleep, mouse not detected, unknown level):
 
 ```sh
 cargo run --release -- --demo
 ```
 
-Below 20 % and not charging, the item switches to "NeedsAttention" status.
+Below 20% and not charging, the item switches to "NeedsAttention" status.
 Right-click → **Quit** to stop.
 
 The `--simulado` mode connects the real battery-reading code to the
 simulated mouse from `wlmouse-core`, whose state changes every 2 seconds
-(82 %, 60 % charging, 15 %, asleep, unplugged, 100 % charging) and which
+(82%, 60% charging, 15%, asleep, unplugged, 100% charging) and which
 reports it just like the real mouse:
 
 ```sh

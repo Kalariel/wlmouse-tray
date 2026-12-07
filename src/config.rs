@@ -5,7 +5,7 @@
 //! with `#` are ignored, as are unknown keys. Only key so far:
 //!
 //! ```text
-//! # auto (follows LANG / LC_MESSAGES), en or fr
+//! # auto (follows LANGUAGE, LC_ALL, LC_MESSAGES, LANG), en or fr
 //! lang=auto
 //! ```
 //!
@@ -131,24 +131,41 @@ fn with_lang(text: &str, choice: LangChoice) -> String {
 /// Records `choice` in the file at `path`, creating its directory if
 /// needed. The new content goes to a temporary file in the same directory,
 /// renamed over the old one, so a crash leaves either version whole.
+///
+/// If `path` is a symlink, the file it points to is the one replaced (the
+/// link stays). The existing file's permissions carry over to the new one.
 pub fn save_lang(path: &Path, choice: LangChoice) -> io::Result<()> {
-    let dir = path
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if is_link {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let dir = target
         .parent()
         .ok_or_else(|| io::Error::other("pas de dossier parent"))?;
     fs::create_dir_all(dir)?;
-    let old = match fs::read_to_string(path) {
+    let old = match fs::read_to_string(&target) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
+    let perms = match fs::metadata(&target) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let mut tmp_name = target.file_name().unwrap_or_default().to_owned();
     tmp_name.push(format!(".tmp.{}", std::process::id()));
     let tmp = dir.join(tmp_name);
     let written = (|| {
         let mut f = fs::File::create(&tmp)?;
+        if let Some(perms) = perms {
+            f.set_permissions(perms)?;
+        }
         f.write_all(with_lang(&old, choice).as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, &target)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -258,6 +275,49 @@ mod tests {
         // No temporary file left behind.
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         assert!(logs.is_empty(), "{logs:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_symlink_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir =
+            std::env::temp_dir().join(format!("wlmouse-tray-config-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real_dir = dir.join("dotfiles");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("config");
+        fs::write(&real, "# mine\nlang=en\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link_dir = dir.join("wlmouse-tray");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("config");
+        symlink(&real, &link).unwrap();
+
+        save_lang(&link, LangChoice::Fr).unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "# mine\nlang=fr\n");
+        let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary file left in either directory.
+        assert_eq!(fs::read_dir(&real_dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&link_dir).unwrap().count(), 1);
+
+        // A plain file keeps its permissions too.
+        let plain = dir.join("plain");
+        fs::write(&plain, "lang=fr\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o640)).unwrap();
+        save_lang(&plain, LangChoice::En).unwrap();
+        assert_eq!(fs::read_to_string(&plain).unwrap(), "lang=en\n");
+        let mode = fs::metadata(&plain).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

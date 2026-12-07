@@ -225,12 +225,16 @@ avec un avertissement dans le journal. Si le fichier ne peut pas être
 écrit, le choix s'applique quand même jusqu'à l'arrêt du démon (le journal
 le signale).
 
-Sous le service systemd, le démon hérite de l'environnement du
-gestionnaire utilisateur, qui contient normalement le `LANG` de la session
-(`systemctl --user show-environment` l'affiche). Pour forcer la langue
-d'« Auto » pour le seul démon, `systemctl --user edit wlmouse-tray`, puis
-dans la section `[Service]` : `Environment=LC_MESSAGES=en_US.UTF-8` (ou
-`fr_FR.UTF-8`), et redémarrer le service.
+C'est le sous-menu qui force une langue : le choix tient quoi que dise
+l'environnement. « Auto » suit l'environnement du démon ; sous le service
+systemd, c'est celui du gestionnaire utilisateur, qui contient normalement
+le `LANG` de la session et, sous GNOME ou Ubuntu, un `LANGUAGE` comme
+`fr:en` (`systemctl --user show-environment` les affiche). Pour changer ce
+que choisit « Auto » pour le seul démon,
+`systemctl --user edit wlmouse-tray`, puis dans la section `[Service]` :
+`Environment=LANGUAGE=fr` (ou `en`), et redémarrer le service. Régler seulement `LC_MESSAGES` ne
+suffit pas quand le gestionnaire exporte `LANGUAGE`, qui passe devant ;
+`Environment=LC_ALL=C` force l'anglais quoi que dise le reste.
 
 ### Alertes de batterie faible
 

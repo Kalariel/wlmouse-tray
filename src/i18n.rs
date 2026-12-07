@@ -394,6 +394,15 @@ mod tests {
         // Ignored with a C locale or no locale, as gettext does.
         assert_eq!(lang(&[("LANGUAGE", "fr"), ("LANG", "C")]), Lang::En);
         assert_eq!(lang(&[("LANGUAGE", "fr")]), Lang::En);
+        // `LC_ALL=C` beats both `LANGUAGE` and `LANG`.
+        assert_eq!(
+            lang(&[
+                ("LANGUAGE", "fr"),
+                ("LC_ALL", "C.UTF-8"),
+                ("LANG", "fr_FR.UTF-8")
+            ]),
+            Lang::En
+        );
     }
 
     #[test]
