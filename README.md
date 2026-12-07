@@ -41,7 +41,9 @@ Avant chaque commande, il prend sans attendre un verrou exclusif
 (`flock`) sur `$XDG_RUNTIME_DIR/wlmouse.lock` (à défaut
 `/run/user/<uid>/wlmouse.lock`, sinon `/tmp/wlmouse-<uid>.lock`) et le
 relâche aussitôt la commande finie ; si un autre programme le tient, la
-lecture est reportée d'une seconde. Le configurateur officiel ne prenant
+lecture est reportée d'une seconde. Le fichier est créé en mode `0600` ;
+un lien symbolique ou un fichier appartenant à un autre utilisateur est
+refusé, et la commande part alors sans verrou. Le configurateur officiel ne prenant
 pas ce verrou, aucune commande n'est non plus envoyée tant qu'un processus
 `wlmouse-app` tourne.
 

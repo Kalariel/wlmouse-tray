@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// File name of the lock, in the runtime directory.
@@ -81,12 +82,8 @@ impl CommandLock {
     /// Tries to take the lock without waiting. `Ok(None)` when another
     /// handle holds it; an error when the file cannot be opened or locked.
     pub fn try_acquire(&self) -> io::Result<Option<LockGuard>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let file = open_owned(&self.path, unsafe { libc::getuid() })?;
         // SAFETY: plain syscall on a descriptor owned by `file`.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(Some(LockGuard { file }));
@@ -98,6 +95,35 @@ impl CommandLock {
             _ => Err(e),
         }
     }
+}
+
+/// Opens (creating it `0o600` if needed) the lock file, refusing a symbolic
+/// link (`O_NOFOLLOW`) or a file not owned by `uid`.
+///
+/// This matters for the shared temp-dir fallback: another user could have
+/// planted `wlmouse-<uid>.lock` there beforehand, as a symlink (to make us
+/// create or lock a file elsewhere) or as a file of theirs (to hold the lock
+/// and block our commands). The check is applied to every path: in the
+/// runtime directory the file is ours anyway. On refusal the caller's usual
+/// "warn once, send without lock" path takes over.
+fn open_owned(path: &Path, uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    // fstat on the open descriptor: no race with a swap of the path.
+    let owner = file.metadata()?.uid();
+    if owner != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("appartient à l'uid {owner}, pas à {uid}"),
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -133,6 +159,47 @@ mod tests {
         let dir = temp_dir("err");
         let lock = CommandLock::new(dir.join("missing").join(FILE_NAME));
         assert!(lock.try_acquire().is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn created_private() {
+        let dir = temp_dir("mode");
+        let path = dir.join(FILE_NAME);
+        let lock = CommandLock::new(&path);
+        drop(lock.try_acquire().unwrap());
+        // The umask can only remove bits from 0o600.
+        let mode = fs::metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(mode & !0o600, 0, "mode {mode:o}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlink_is_refused() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("target");
+        fs::write(&target, b"").unwrap();
+        let link = dir.join(FILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = CommandLock::new(&link).try_acquire().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        // Dangling link: not created through it either.
+        fs::remove_file(&target).unwrap();
+        assert!(CommandLock::new(&link).try_acquire().is_err());
+        assert!(!target.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn foreign_owner_is_refused() {
+        let dir = temp_dir("owner");
+        let path = dir.join(FILE_NAME);
+        // A real chown needs root: pretend we are someone else instead.
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let err = open_owned(&path, me.wrapping_add(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(open_owned(&path, me).is_ok());
         fs::remove_dir_all(&dir).unwrap();
     }
 
