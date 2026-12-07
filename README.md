@@ -1,50 +1,54 @@
+*[Version française](README.fr.md)*
+
 # wlmouse-tray
 
-Petit démon qui affiche le niveau de batterie d'une souris **WLMOUSE Beast Max**
-dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
+A small daemon that shows the battery level of a **WLMOUSE Beast Max** mouse
+in the system tray (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 
-- L'icône affiche directement le pourcentage, colorée selon le niveau.
-- Un cadre doré l'entoure pendant la charge, et un « zz » s'affiche quand la
-  souris est en veille.
-- Des notifications de bureau préviennent quand la batterie descend à 20 %
-  puis à 10 % ; elles se réarment au-dessus de 25 %.
-- Un clic gauche sur l'icône relit la batterie sans attendre ; le clic droit
-  ouvre le menu, qui permet de changer l'étage de DPI, le profil et la
-  fréquence d'interrogation (polling), et de lancer le configurateur
-  officiel s'il est installé.
-- Le démon suit la souris branchée par câble ou par le récepteur sans fil, et
-  bascule tout seul de l'un à l'autre.
-- Un service systemd utilisateur le lance avec la session graphique.
+- The icon shows the percentage directly, colored according to the level.
+- A gold frame surrounds it while charging, and a "zz" is shown when the
+  mouse is asleep.
+- Desktop notifications warn when the battery drops to 20 %, then to
+  10 %; they re-arm once the level is back above 25 %.
+- Left-clicking the icon re-reads the battery right away; right-clicking
+  opens the menu, which lets you change the DPI stage, the profile and the
+  polling rate, and launch the official configurator if it is installed.
+- The daemon follows the mouse whether it is connected by cable or through
+  the wireless receiver, and switches between the two on its own.
+- A systemd user service starts it with the graphical session.
 
-## Crédits
+The interface (menu labels, tooltip, notifications) is currently in French;
+the labels quoted below are given as they appear, with an English gloss.
 
-La communication avec la souris repose sur la crate `wlmouse-core` du dépôt
-[joaquimoiio/softwares](https://github.com/joaquimoiio/softwares) (licence MIT),
-utilisée comme dépendance git épinglée sur un commit précis.
+## Credits
 
-## Compilation
+Communication with the mouse relies on the `wlmouse-core` crate from the
+[joaquimoiio/softwares](https://github.com/joaquimoiio/softwares) repository
+(MIT license), used as a git dependency pinned to a specific commit.
+
+## Building
 
 ```sh
 cargo build --release
 ```
 
-Le binaire se trouve ensuite dans `target/release/wlmouse-tray`.
+The binary is then in `target/release/wlmouse-tray`.
 
 ## Installation
 
-Tout se fait dans le compte de l'utilisateur, sans `sudo` (sauf, au besoin,
-la règle udev ci-dessous).
+Everything happens in the user's account, without `sudo` (except, if
+needed, for the udev rule below).
 
-1. Compiler et installer le binaire dans `~/.cargo/bin/` :
+1. Build and install the binary into `~/.cargo/bin/`:
 
    ```sh
    cargo install --path . --locked
    ```
 
-2. Installer le service systemd utilisateur, qui lance le démon avec la
-   session graphique (Plasma 6 atteint `graphical-session.target`) et le
-   relance en cas de plantage. Quitter d'abord toute instance lancée à la
-   main (clic droit → « Quitter »), sinon deux icônes s'affichent :
+2. Install the systemd user service, which starts the daemon with the
+   graphical session (Plasma 6 reaches `graphical-session.target`) and
+   restarts it if it crashes. First quit any instance started by hand
+   (right-click → **Quitter** (Quit)), otherwise two icons will show up:
 
    ```sh
    mkdir -p ~/.config/systemd/user
@@ -53,42 +57,41 @@ la règle udev ci-dessous).
    systemctl --user enable --now wlmouse-tray.service
    ```
 
-   Le service suppose le binaire dans `~/.cargo/bin/wlmouse-tray` ; si
-   `CARGO_INSTALL_ROOT` ou `CARGO_HOME` pointe ailleurs, adapter la ligne
-   `ExecStart=` de la copie.
+   The service assumes the binary is at `~/.cargo/bin/wlmouse-tray`; if
+   `CARGO_INSTALL_ROOT` or `CARGO_HOME` points elsewhere, adjust the
+   `ExecStart=` line in the copy.
 
-3. Suivre les messages du démon :
+3. Follow the daemon's messages:
 
    ```sh
    journalctl --user -u wlmouse-tray -f
    ```
 
-   (`systemctl --user status wlmouse-tray` pour l'état du service.)
-   Clic droit → « Quitter » arrête le démon sans qu'il soit relancé ; il revient à
-   la session suivante, ou avec `systemctl --user start wlmouse-tray`.
+   (`systemctl --user status wlmouse-tray` for the service status.)
+   Right-click → **Quitter** stops the daemon without it being restarted; it
+   comes back at the next session, or with `systemctl --user start wlmouse-tray`.
 
-Pour mettre à jour : relancer `cargo install --path . --locked`, puis
+To update: run `cargo install --path . --locked` again, then
 `systemctl --user restart wlmouse-tray`.
 
-### Accès à la souris
+### Mouse access
 
-Le démon ouvre les nœuds `/dev/hidraw*` de la souris en lecture et en
-écriture. Vérifier avec `ls -l /dev/hidraw*` : s'ils sont par exemple
-`crw-rw---- root users` et que l'utilisateur est dans le groupe `users`
-(`id`), il n'y a rien à faire. Sinon, la règle udev proposée par
-[joaquimoiio/softwares](https://github.com/joaquimoiio/softwares) donne
-l'accès à l'utilisateur de la session (c'est la seule étape qui demande
-`sudo`) :
+The daemon opens the mouse's `/dev/hidraw*` nodes for reading and writing.
+Check with `ls -l /dev/hidraw*`: if they are, for example,
+`crw-rw---- root users` and the user is in the `users` group (`id`), there
+is nothing to do. Otherwise, the udev rule provided by
+[joaquimoiio/softwares](https://github.com/joaquimoiio/softwares) grants
+access to the session user (this is the only step that requires `sudo`):
 
 ```
 # /etc/udev/rules.d/70-perifericos-hid.rules
 KERNEL=="hidraw*", ATTRS{idVendor}=="36a7", TAG+="uaccess"
 ```
 
-puis `sudo udevadm control --reload && sudo udevadm trigger` (ou
-débrancher et rebrancher le récepteur).
+then `sudo udevadm control --reload && sudo udevadm trigger` (or unplug
+and replug the receiver).
 
-### Désinstallation
+### Uninstalling
 
 ```sh
 systemctl --user disable --now wlmouse-tray.service
@@ -97,43 +100,42 @@ systemctl --user daemon-reload
 cargo uninstall wlmouse-tray
 ```
 
-## Utilisation
+## Usage
 
 ```sh
 cargo run --release
 ```
 
-Sans option, le démon suit la vraie souris (câble préféré au récepteur ;
-le changement est détecté en 2 secondes). Il écoute passivement les
-notifications de la souris (batterie, veille, profil, DPI), sans gêner les
-autres programmes, et ne l'interroge qu'au démarrage, au réveil, et après
-5 minutes sans nouvelle de la batterie (toutes les 30 secondes si la souris
-n'a pas d'interface de notifications), jamais plus d'une fois toutes les
-5 secondes.
+With no option, the daemon follows the real mouse (cable preferred over the
+receiver; a switch is detected within 2 seconds). It passively listens to
+the mouse's notifications (battery, sleep, profile, DPI), without getting in
+the way of other programs, and only queries it at startup, on wake-up, and
+after 5 minutes without battery news (every 30 seconds if the mouse has no
+notification interface), never more than once every 5 seconds.
 
-Un clic gauche sur l'icône demande une lecture tout de suite ; le clic droit
-ouvre le menu (voir « Menu » ci-dessous). Pas de notification ni de
-message : l'icône se met à jour avec le résultat. La lecture suit presque
-les mêmes règles que les autres : si la précédente commande date de moins
-d'une seconde, si `wlmouse-app` tourne ou si le verrou ci-dessous est pris,
-elle attend que la voie soit libre (vérifié chaque seconde) puis part
-d'elle-même. Plusieurs clics rapprochés ne donnent
-qu'une lecture ; une souris en veille répond « en veille », sans nouvel
-essai. Souris non détectée, le clic relance simplement la recherche.
+Left-clicking the icon requests a reading right away; right-clicking opens
+the menu (see "Menu" below). No notification or message: the icon updates
+with the result. The reading follows almost the same rules as the others:
+if the previous command was less than a second ago, if `wlmouse-app` is
+running or if the lock below is held, it waits until the way is clear
+(checked every second) and then goes out on its own. Several clicks in
+quick succession give only one reading; a sleeping mouse shows as
+"en veille" (asleep), with no retry. If the mouse is not detected, the
+click simply restarts the search.
 
-Avant chaque commande, il prend sans attendre un verrou exclusif
-(`flock`) sur `$XDG_RUNTIME_DIR/wlmouse.lock` (à défaut
-`/run/user/<uid>/wlmouse.lock`, sinon `/tmp/wlmouse-<uid>.lock`) et le
-relâche aussitôt la commande finie ; si un autre programme le tient, la
-lecture est reportée d'une seconde. Le fichier est créé en mode `0600` ;
-un lien symbolique ou un fichier appartenant à un autre utilisateur est
-refusé, et la commande part alors sans verrou. Le configurateur officiel ne prenant
-pas ce verrou, aucune commande n'est non plus envoyée tant qu'un processus
-`wlmouse-app` tourne.
+Before each command, it takes an exclusive lock (`flock`), without
+waiting, on `$XDG_RUNTIME_DIR/wlmouse.lock` (failing that
+`/run/user/<uid>/wlmouse.lock`, otherwise `/tmp/wlmouse-<uid>.lock`) and
+releases it as soon as the command is done; if another program holds it,
+the reading is postponed by a second. The file is created with mode
+`0600`; a symbolic link or a file owned by another user is rejected, and
+the command is then sent without the lock. Since the official configurator
+does not take this lock, no command is sent either while a `wlmouse-app`
+process is running.
 
-L'ancienne option `--hidraw` est toujours acceptée et ne change rien.
+The old `--hidraw` option is still accepted and changes nothing.
 
-Pour voir les notifications brutes et les lectures sur la sortie d'erreur :
+To see the raw notifications and readings on standard error:
 
 ```sh
 WLMOUSE_TRAY_DEBUG=1 cargo run --release
@@ -141,92 +143,90 @@ WLMOUSE_TRAY_DEBUG=1 cargo run --release
 
 ### Menu
 
-Le clic droit ouvre le menu : l'état de la batterie, puis trois
-sous-menus, puis « Ouvrir le configurateur » (si disponible) et
-« Quitter ».
+Right-clicking opens the menu: the battery status, then three submenus,
+then **Ouvrir le configurateur** (Open the configurator, if available) and
+**Quitter** (Quit).
 
-- **DPI** : les étages de DPI du profil actif, tels que réglés dans la
-  souris (« 800 », ou « 800×600 » si X et Y diffèrent) ; l'étage actif est
-  coché. Choisir un étage l'active ; la table elle-même n'est jamais
-  modifiée. Un appui sur le bouton DPI de la souris est suivi aussitôt.
-- **Profil** : les trois profils de la souris. Les noms d'usine ne sont pas
-  lisibles, ils s'affichent donc souvent « Profil 1 », « Profil 2 »,
-  « Profil 3 ». Après un changement de profil, ses DPI et son polling sont
-  relus.
-- **Polling** : 125, 250, 500 et 1000 Hz par le câble ; par le récepteur
-  sans fil, 2000, 4000 et 8000 Hz en plus. Les récepteurs 4K et 8K ayant le
-  même identifiant USB, impossible de les distinguer : tous les taux sont
-  proposés, et la souris refuse ceux que son récepteur ne gère pas (le refus
-  est noté dans le journal, le réglage ne bouge pas).
+- **DPI**: the DPI stages of the active profile, as set in the mouse
+  ("800", or "800×600" if X and Y differ); the active stage is checked.
+  Picking a stage activates it; the table itself is never modified. A press
+  on the mouse's DPI button is picked up immediately.
+- **Profil** (Profile): the mouse's three profiles. The factory names are
+  not readable, so they often show as "Profil 1", "Profil 2", "Profil 3".
+  After a profile change, its DPI and polling rate are re-read.
+- **Polling**: 125, 250, 500 and 1000 Hz over the cable; through the
+  wireless receiver, 2000, 4000 and 8000 Hz as well. Since the 4K and 8K
+  receivers share the same USB ID, they cannot be told apart: all rates are
+  offered, and the mouse rejects those its receiver does not support (the
+  rejection is logged, the setting does not change).
 
-La coche ne bouge qu'une fois le réglage confirmé par la souris : un choix
-refusé ou perdu laisse le menu tel qu'il était. Comme le clic gauche, un
-changement attend au plus une seconde après la commande précédente, et
-deux choix rapprochés dans le même sous-menu n'envoient que le dernier.
+The check mark only moves once the mouse has confirmed the setting: a
+rejected or lost choice leaves the menu as it was. As with the left click,
+a change waits at most one second after the previous command, and two
+choices in quick succession in the same submenu only send the last one.
 
-Les sous-menus sont grisés tant que les réglages ne sont pas connus, quand
-la souris est en veille ou absente, quand le verrou est pris par un autre
-programme et tant que `wlmouse-app` tourne. Dans ce dernier cas, un
-changement demandé est abandonné (et noté dans le journal) plutôt que
-gardé pour plus tard ; le menu revient environ une seconde après la
-fermeture de l'application, et tous les réglages sont alors relus, puisque
-l'application a pu les modifier.
+The submenus are greyed out while the settings are not known, when the
+mouse is asleep or absent, when the lock is held by another program, and
+while `wlmouse-app` is running. In that last case, a requested change is
+dropped (and logged) rather than kept for later; the menu comes back about
+a second after the application closes, and all settings are then re-read,
+since the application may have changed them.
 
-**Ouvrir le configurateur** n'apparaît que si un exécutable `wlmouse-app`
-se trouve dans le `PATH` du démon. Lancé à la main, c'est celui du
-terminal ; sous le service systemd, c'est celui du gestionnaire systemd de
-l'utilisateur, qui peut ne pas contenir `~/.local/bin`. Pour l'y ajouter,
-`systemctl --user edit wlmouse-tray`, puis dans la section `[Service]` :
-`Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` (à adapter).
-Le démon lance le configurateur sans shell ; les sous-menus se grisent
-pendant qu'il tourne. Sous le service, il le lance via
-`systemd-run --user --scope` dans une unité à part : quitter ou redémarrer
-le démon ne le ferme pas. Si `systemd-run` est introuvable, il le lance
-directement, et le configurateur s'arrête alors avec le service (le
-journal le signale).
+**Ouvrir le configurateur** only appears if a `wlmouse-app` executable is
+in the daemon's `PATH`. When started by hand, that is the terminal's;
+under the systemd service, it is the user's systemd manager's, which may
+not include `~/.local/bin`. To add it, run
+`systemctl --user edit wlmouse-tray`, then in the `[Service]` section:
+`Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` (adjust as
+needed). The daemon launches the configurator without a shell; the
+submenus are greyed out while it runs. Under the service, it launches it
+via `systemd-run --user --scope` in a separate unit: quitting or
+restarting the daemon does not close it. If `systemd-run` cannot be found,
+it launches it directly, and the configurator then stops along with the
+service (the log says so).
 
-Limite connue : on ne sait pas encore si la souris garde l'étage de DPI,
-le profil et le polling choisis après un débranchement ou un changement de
-récepteur. Le démon relit tout à chaque nouvelle connexion, le menu
-montre donc toujours ce que la souris annonce.
+Known limitation: it is not yet known whether the mouse keeps the chosen
+DPI stage, profile and polling rate after being unplugged or switched to
+another receiver. The daemon re-reads everything on each new connection,
+so the menu always shows what the mouse reports.
 
-### Alertes de batterie faible
+### Low battery alerts
 
-Une notification de bureau prévient quand la batterie descend à 20 %
-(« Pense à la brancher. »), puis une seconde, critique, à 10 %. Chacune ne
-s'affiche qu'une fois ; elles se réarment seulement quand le niveau repasse
-au-dessus de 25 %, pour éviter d'en recevoir une à chaque petite variation
-autour du seuil ou à chaque faux contact du câble de charge. Aucune alerte
-pendant la charge ; un niveau lu à 0 % est ignoré (ce n'est pas une vraie
-mesure) ; une souris en veille compte avec son dernier niveau connu. Si le
-démon démarre déjà sous un seuil, l'alerte correspondante s'affiche une
-fois. Les seuils sont fixes pour l'instant.
+A desktop notification warns when the battery drops to 20 %
+("Pense à la brancher.", i.e. "Remember to plug it in."), then a second,
+critical one at 10 %. Each is shown only once; they re-arm only when the
+level goes back above 25 %, to avoid getting one on every small fluctuation
+around the threshold or every loose contact of the charging cable. No
+alert while charging; a level read as 0 % is ignored (it is not a real
+measurement); a sleeping mouse counts with its last known level. If the
+daemon starts already below a threshold, the corresponding alert is shown
+once. The thresholds are fixed for now.
 
-Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
-par l'utilisateur (voir « Accès à la souris » ci-dessus).
+The mouse's `/dev/hidraw*` nodes must be readable and writable by the user
+(see "Mouse access" above).
 
-## Démonstration
+## Demo
 
-Pour voir l'icône, l'infobulle et le menu sans souris, le mode démo fait
-défiler des états fictifs toutes les 2 secondes (78 %, 42 % en charge, 15 %,
-5 %, 100 % en charge, 42 % en veille, souris non détectée, niveau inconnu) :
+To see the icon, tooltip and menu without a mouse, demo mode cycles
+through fake states every 2 seconds (78 %, 42 % charging, 15 %, 5 %,
+100 % charging, 42 % asleep, mouse not detected, unknown level):
 
 ```sh
 cargo run --release -- --demo
 ```
 
-Sous 20 % hors charge, l'élément passe en statut « NeedsAttention ».
-Clic droit → « Quitter » pour arrêter.
+Below 20 % and not charging, the item switches to "NeedsAttention" status.
+Right-click → **Quitter** to stop.
 
-Le mode `--simulado` branche le vrai code de lecture de la batterie sur la souris
-simulée de `wlmouse-core`, dont l'état change toutes les 2 secondes (82 %,
-60 % en charge, 15 %, en veille, débranché, 100 % en charge) et qui le
-notifie comme la vraie souris :
+The `--simulado` mode connects the real battery-reading code to the
+simulated mouse from `wlmouse-core`, whose state changes every 2 seconds
+(82 %, 60 % charging, 15 %, asleep, unplugged, 100 % charging) and which
+reports it just like the real mouse:
 
 ```sh
 cargo run --release -- --simulado
 ```
 
-## Licence
+## License
 
 MIT
