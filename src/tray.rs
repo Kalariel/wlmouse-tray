@@ -3,8 +3,8 @@
 //! [`BeastTray`] is the ksni model: it holds the current [`TrayState`] and the
 //! icon pixmaps rendered from it. [`TrayHandle`] is what the rest of the
 //! program keeps: [`TrayHandle::set_state`] pushes a new state (from the demo
-//! loop today, from the device worker later) and ksni signals the changed
-//! properties to the tray host.
+//! loop or the device worker) and ksni signals the changed properties to the
+//! tray host.
 
 use std::sync::mpsc::Sender;
 
@@ -18,7 +18,7 @@ use crate::icon::{self, IconState};
 pub const DEVICE_NAME: &str = "Beast Max";
 
 /// Pixmap sizes published in `IconPixmap`. The host (Plasma builds a `QIcon`
-/// from the list) picks the closest size for the panel and its scale factor,
+/// from the list) may pick the closest size for the panel and its scale factor,
 /// so several sizes keep the digits crisp instead of being rescaled.
 pub const ICON_SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
 
@@ -193,16 +193,21 @@ impl ksni::Tray for BeastTray {
     }
 }
 
-/// Owner side of the running tray service.
+/// Owner side of the running tray service. Clones drive the same service.
+#[derive(Clone)]
 pub struct TrayHandle {
     handle: ksni::blocking::Handle<BeastTray>,
 }
 
 impl TrayHandle {
-    /// Registers the item on the session bus. Fails if D-Bus or the
-    /// StatusNotifierWatcher (the tray host) is unavailable.
+    /// Registers the item on the session bus. Fails if D-Bus is
+    /// unavailable. A missing StatusNotifierWatcher is not an error: at login
+    /// the daemon may start before Plasma's panel, so ksni waits for the
+    /// watcher to appear and registers then (`assume_sni_available`).
     pub fn spawn(state: TrayState, quit: Sender<()>) -> Result<Self, ksni::Error> {
-        let handle = BeastTray::new(state, quit).spawn()?;
+        let handle = BeastTray::new(state, quit)
+            .assume_sni_available(true)
+            .spawn()?;
         Ok(TrayHandle { handle })
     }
 
@@ -291,6 +296,8 @@ mod tests {
         for (icon, &size) in icons.iter().zip(&ICON_SIZES) {
             assert_eq!((icon.width, icon.height), (size as i32, size as i32));
             assert_eq!(icon.data.len(), (size * size * 4) as usize);
+            // Top-left pixel: transparent, alpha first (ARGB).
+            assert_eq!(icon.data[0], 0, "corner alpha at {size} px");
         }
     }
 
