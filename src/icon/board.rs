@@ -4,8 +4,8 @@
 //! WLMOUSE_BOARD_DIR=/some/dir cargo test board -- --ignored
 //! ```
 //!
-//! Writes `board_x4.png` (nearest-neighbour ×4, to see the pixels) and
-//! `board_x1.png` (actual size) to `$WLMOUSE_BOARD_DIR`, or `target/boards`.
+//! Writes `board_x4_v2.png` (nearest-neighbour ×4, to see the pixels) and
+//! `board_x1_v2.png` (actual size) to `$WLMOUSE_BOARD_DIR`, or `target/boards`.
 
 use super::*;
 use std::fs::File;
@@ -22,38 +22,29 @@ const TEXT: Rgba = [0xF4, 0xF4, 0xF4, 0xFF];
 const LABEL_SCALE: i32 = 3;
 const PAD: i32 = 8;
 
-fn cases() -> Vec<(&'static str, IconState, Style)> {
+fn cases() -> Vec<(String, IconState)> {
     let p = |level: Option<u8>, charging, asleep| IconState::Present {
         level,
         charging,
         asleep,
     };
-    let f = Style {
-        full_label: FullLabel::Letter,
-    };
-    let d = Style {
-        full_label: FullLabel::Digits,
-    };
-    vec![
-        ("5", p(Some(5), false, false), f),
-        ("15", p(Some(15), false, false), f),
-        ("20", p(Some(20), false, false), f),
-        ("42", p(Some(42), false, false), f),
-        ("36", p(Some(36), false, false), f),
-        ("51", p(Some(51), false, false), f),
-        ("78", p(Some(78), false, false), f),
-        ("90", p(Some(90), false, false), f),
-        ("100 AS F", p(Some(100), false, false), f),
-        ("100 AS 100", p(Some(100), false, false), d),
-        ("15 CHARGING", p(Some(15), true, false), f),
-        ("78 CHARGING", p(Some(78), true, false), f),
-        ("F CHARGING", p(Some(100), true, false), f),
-        ("100 CHARGING", p(Some(100), true, false), d),
-        ("42 ASLEEP", p(Some(42), false, true), f),
-        ("ASLEEP NO LVL", p(None, false, true), f),
-        ("UNKNOWN", p(None, false, false), f),
-        ("NO MOUSE", IconState::Disconnected, f),
-    ]
+    let levels = [5, 15, 42, 78, 100];
+    let mut cases: Vec<(String, IconState)> = levels
+        .iter()
+        .map(|&l| (l.to_string(), p(Some(l), false, false)))
+        .collect();
+    cases.extend(
+        levels
+            .iter()
+            .map(|&l| (format!("{l} CHARGING"), p(Some(l), true, false))),
+    );
+    cases.extend([
+        ("42 ASLEEP".to_owned(), p(Some(42), false, true)),
+        ("42 CHG ASLEEP".to_owned(), p(Some(42), true, true)),
+        ("UNKNOWN".to_owned(), p(None, false, false)),
+        ("NO MOUSE".to_owned(), IconState::Disconnected),
+    ]);
+    cases
 }
 
 /// 3×5 label font (board only).
@@ -153,7 +144,7 @@ fn blit(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, scale: i32) {
 fn build_board(scale: i32) -> Pixmap {
     let cases = cases();
     let label_h = 5 * LABEL_SCALE;
-    let label_col = cases.iter().map(|c| label_width(c.0)).max().unwrap() + 2 * PAD;
+    let label_col = cases.iter().map(|c| label_width(&c.0)).max().unwrap() + 2 * PAD;
     let max_icon = *SIZES.iter().max().unwrap() as i32 * scale;
     let col_w: Vec<i32> = BACKGROUNDS
         .iter()
@@ -184,10 +175,10 @@ fn build_board(scale: i32) -> Pixmap {
                 PAD,
                 &header,
             );
-            for (row, (_, state, style)) in cases.iter().enumerate() {
+            for (row, (_, state)) in cases.iter().enumerate() {
                 let y = header_h + row as i32 * (row_h + spacing);
                 fill_rect(&mut board, x, y, cw, row_h, bg);
-                let icon = render_with(state, size, style);
+                let icon = render(state, size);
                 let side = size as i32 * scale;
                 blit(
                     &mut board,
@@ -201,7 +192,7 @@ fn build_board(scale: i32) -> Pixmap {
             col += 1;
         }
     }
-    for (row, (name, _, _)) in cases.iter().enumerate() {
+    for (row, (name, _)) in cases.iter().enumerate() {
         let y = header_h + row as i32 * (row_h + spacing);
         draw_label(&mut board, PAD, y + (row_h - label_h) / 2, name);
     }
@@ -227,7 +218,7 @@ fn board() {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/boards"));
     std::fs::create_dir_all(&dir).unwrap();
     for scale in [4, 1] {
-        let path = dir.join(format!("board_x{scale}.png"));
+        let path = dir.join(format!("board_x{scale}_v2.png"));
         save_png(&build_board(scale), &path);
         println!("wrote {}", path.display());
     }

@@ -2,8 +2,10 @@
 //!
 //! The icon shows the battery percentage itself, drawn with a hand-made,
 //! size-adaptive bitmap digit font (no system fonts). Every shape gets a 1 px
-//! dark outline so the icon reads on both light and dark panels. A small band
-//! above the digits carries the status marks (charging bolt, "zz" when asleep).
+//! dark outline so the icon reads on both light and dark panels. While
+//! charging, the digits keep their size, their outline turns yellow and a
+//! lightning bolt stands to their left. When asleep, a small band above the
+//! digits carries a "zz".
 //!
 //! Everything here is pure: `render` turns an [`IconState`] into an RGBA
 //! [`Pixmap`]; [`Pixmap::to_argb32`] converts it to the ARGB32 big-endian
@@ -28,7 +30,12 @@ pub const COLOR_LOW: Rgba = [0xFF, 0x45, 0x3A, 0xFF];
 pub const COLOR_INACTIVE: Rgba = [0xA8, 0xAD, 0xB4, 0xFF];
 pub const COLOR_OUTLINE: Rgba = [0x10, 0x12, 0x15, 0xFF];
 pub const COLOR_BOLT: Rgba = [0xFF, 0xE8, 0x4A, 0xFF];
+/// Outline of the digits while charging.
+pub const COLOR_CHARGING_OUTLINE: Rgba = COLOR_BOLT;
 pub const COLOR_ZZ: Rgba = [0xA6, 0xC8, 0xFF, 0xFF];
+
+/// Smallest icon side drawn; smaller requests are rendered at this size.
+pub const MIN_SIZE: u32 = 16;
 
 /// What the icon has to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,22 +49,6 @@ pub enum IconState {
         charging: bool,
         asleep: bool,
     },
-}
-
-/// How a full battery (100 %) is labelled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FullLabel {
-    /// A single "F": as large as two-digit levels.
-    #[default]
-    Letter,
-    /// "100": three narrower digits.
-    Digits,
-}
-
-/// Rendering options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Style {
-    pub full_label: FullLabel,
 }
 
 /// Colour bucket of a battery level.
@@ -88,14 +79,9 @@ pub fn bucket(level: u8) -> LevelBucket {
     }
 }
 
-/// Text drawn for a level (clamped to 100).
-pub fn label(level: u8, style: &Style) -> String {
-    let level = level.min(100);
-    if level == 100 && style.full_label == FullLabel::Letter {
-        "F".to_owned()
-    } else {
-        level.to_string()
-    }
+/// Text drawn for a level (clamped to 100, so a full battery reads "100").
+pub fn label(level: u8) -> String {
+    level.min(100).to_string()
 }
 
 /// RGBA8 image, straight alpha, row-major, top-left origin.
@@ -161,13 +147,10 @@ pub fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Renders the icon with the default [`Style`].
+/// Renders the icon as a `size`×`size` RGBA pixmap. `size` is raised to
+/// [`MIN_SIZE`] if smaller: the glyph metrics need that much room.
 pub fn render(state: &IconState, size: u32) -> Pixmap {
-    render_with(state, size, &Style::default())
-}
-
-/// Renders the icon as a `size`×`size` RGBA pixmap.
-pub fn render_with(state: &IconState, size: u32, style: &Style) -> Pixmap {
+    let size = size.max(MIN_SIZE);
     let s = size as i32;
     let layers = match *state {
         IconState::Disconnected => disconnected_layers(s),
@@ -175,7 +158,7 @@ pub fn render_with(state: &IconState, size: u32, style: &Style) -> Pixmap {
             level,
             charging,
             asleep,
-        } => present_layers(s, level, charging, asleep, style),
+        } => present_layers(s, level, charging, asleep),
     };
     let mut pix = Pixmap::new(size, size);
     for layer in &layers {
@@ -290,10 +273,11 @@ impl Mask {
     }
 }
 
-/// A group of filled shapes sharing one dark outline. Layers are painted in
+/// A group of filled shapes sharing one 1 px outline. Layers are painted in
 /// order, so a later layer's outline cuts through earlier ones.
 struct Layer {
     shapes: Vec<(Mask, Rgba)>,
+    outline: Rgba,
 }
 
 impl Layer {
@@ -306,7 +290,7 @@ impl Layer {
             all.union_with(m);
         }
         let outline = all.dilate();
-        paint_mask(pix, &outline, COLOR_OUTLINE);
+        paint_mask(pix, &outline, self.outline);
         for (m, c) in &self.shapes {
             paint_mask(pix, m, *c);
         }
@@ -341,7 +325,6 @@ fn glyph_pattern(c: char) -> Option<[&'static str; 5]> {
         '7' => ["###", "..#", "..#", "..#", "..#"],
         '8' => ["###", "#.#", "###", "#.#", "###"],
         '9' => ["###", "#.#", "###", "..#", "###"],
-        'F' => ["###", "#..", "##.", "#..", "#.."],
         '?' => ["###", "..#", ".##", "...", ".#."],
         _ => return None,
     })
@@ -365,7 +348,13 @@ const ASPECT: f32 = 0.62;
 
 impl GlyphMetrics {
     fn with_width(w: i32, h: i32) -> Self {
-        let t = ((w as f32 * WEIGHT).round() as i32).clamp(1, (w - 1) / 2);
+        let t = (w as f32 * WEIGHT).round() as i32;
+        Self::with_stroke(w, h, t)
+    }
+
+    /// Stroke `t`, thinned if needed to leave a 1 px counter.
+    fn with_stroke(w: i32, h: i32, t: i32) -> Self {
+        let t = t.min((w - 1) / 2).max(1);
         GlyphMetrics { w, h, t }
     }
 
@@ -414,9 +403,6 @@ impl GlyphMetrics {
         let Some(p) = glyph_pattern(c) else {
             return [false; 4];
         };
-        if c == 'F' {
-            return [false; 4];
-        }
         let on = |r: usize, col: usize| p[r].as_bytes()[col] == b'#';
         [
             on(0, 0) && on(0, 1) && on(1, 0), // top-left
@@ -447,7 +433,7 @@ impl GlyphMetrics {
     }
 }
 
-/// Where the text (and the optional status band) go in a `s`×`s` icon.
+/// Where the text, the charging bolt and the status band go in a `s`×`s` icon.
 #[derive(Clone, Debug)]
 struct TextLayout {
     metrics: GlyphMetrics,
@@ -456,7 +442,9 @@ struct TextLayout {
     y: i32,
     /// Bounding box of the glyph fills (outline excluded).
     bounds: Rect,
-    /// Area for status marks above the digits.
+    /// Charging bolt, left of the digits.
+    bolt: Option<Rect>,
+    /// Area for the "zz" above the digits.
     band: Option<Rect>,
 }
 
@@ -474,7 +462,35 @@ fn band_min(s: i32) -> i32 {
     ((s as f32 * 0.30).round() as i32).max(5)
 }
 
-fn layout_text(text: &str, s: i32, with_band: bool) -> TextLayout {
+/// Width of the charging bolt for digits of height `h`.
+fn bolt_width(h: i32) -> i32 {
+    ((h as f32 * 0.32).round() as i32).max(4)
+}
+
+/// Narrowest glyph `fit_text` goes down to.
+const MIN_GLYPH_W: i32 = 3;
+
+/// Glyphs of height `h`, starting at width `w` and narrowed until `width_of`
+/// fits in `avail` (or the glyph is minimal). The stroke keeps the usual
+/// [`WEIGHT`] ratio to the width, never exceeding `t`.
+fn fit_text(
+    w: i32,
+    h: i32,
+    t: i32,
+    avail: i32,
+    width_of: impl Fn(&GlyphMetrics) -> i32,
+) -> GlyphMetrics {
+    let at = |w: i32| GlyphMetrics::with_stroke(w, h, GlyphMetrics::with_width(w, h).t.min(t));
+    let mut w = w.max(MIN_GLYPH_W);
+    let mut m = at(w);
+    while width_of(&m) > avail && w > MIN_GLYPH_W {
+        w -= 1;
+        m = at(w);
+    }
+    m
+}
+
+fn layout_text(text: &str, s: i32, with_band: bool, with_bolt: bool) -> TextLayout {
     let gap = glyph_gap(s);
     let avail = s - 2; // 1 px outline on each side
     let base_w = (avail - gap) / 2; // two regular digits fill the width
@@ -489,16 +505,25 @@ fn layout_text(text: &str, s: i32, with_band: bool) -> TextLayout {
     let width_of = |m: &GlyphMetrics| {
         chars.iter().map(|&c| m.advance(c)).sum::<i32>() + gap * (chars.len() as i32 - 1).max(0)
     };
-    // Narrow the glyphs until the text fits (only "100" needs it).
-    let mut metrics = GlyphMetrics::with_width(base_w, h);
-    let mut w = base_w;
-    while width_of(&metrics) > avail && w > 3 {
-        w -= 1;
-        metrics = GlyphMetrics::with_width(w, h);
-    }
+    // Full-size glyphs, narrowed only as far as the text needs ("100").
+    let full = GlyphMetrics::with_width(base_w, h);
+    let full = fit_text(base_w, h, full.t, avail, width_of);
+
+    // The bolt takes room on the left: the glyphs keep their height and only
+    // get narrower. The bolt may touch the icon's left edge.
+    let (metrics, bolt_w) = if with_bolt {
+        let bolt_w = bolt_width(h);
+        let text_avail = s - 2 - bolt_w; // bolt, outline column, text, outline
+        (fit_text(full.w, h, full.t, text_avail, width_of), bolt_w)
+    } else {
+        (full, 0)
+    };
     let total = width_of(&metrics);
 
-    let x0 = (s - total) / 2;
+    let lead = if with_bolt { bolt_w + 1 } else { 0 };
+    let group = lead + total;
+    let gx = ((s - group) / 2).max(0);
+    let x0 = gx + lead;
     let y = if with_band { s - 1 - h } else { (s - h) / 2 };
     let mut glyphs = Vec::with_capacity(chars.len());
     let mut x = x0;
@@ -506,23 +531,19 @@ fn layout_text(text: &str, s: i32, with_band: bool) -> TextLayout {
         glyphs.push((c, x));
         x += metrics.advance(c) + gap;
     }
-    let band = with_band.then(|| Rect::new(1, 1, s - 2, y - 2));
     TextLayout {
         metrics,
         glyphs,
         y,
         bounds: Rect::new(x0, y, total, h),
-        band,
+        bolt: with_bolt.then(|| Rect::new(gx, y, bolt_w, h)),
+        band: with_band.then(|| Rect::new(1, 1, s - 2, y - 2)),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Marks and states
 // ---------------------------------------------------------------------------
-
-fn bolt_width(bh: i32) -> i32 {
-    ((bh as f32 * 0.65).round() as i32).max(3)
-}
 
 /// Lightning bolt filling `r`.
 fn draw_bolt(m: &mut Mask, r: Rect) {
@@ -558,7 +579,7 @@ fn point_in_polygon(pts: &[(f32, f32)], x: f32, y: f32) -> bool {
 
 /// Sizes of the big and small "z" for a band of height `bh`.
 fn zz_sizes(bh: i32) -> (i32, i32) {
-    let big = ((bh as f32 * 0.75).round() as i32).clamp(3, bh);
+    let big = ((bh as f32 * 0.75).round() as i32).min(bh).max(3);
     let small = ((big as f32 * 0.7).round() as i32).max(3);
     (big, small)
 }
@@ -588,55 +609,51 @@ fn draw_zz(m: &mut Mask, x0: i32, y0: i32, bh: i32) {
     draw_z(m, x0 + big + 1, y0, small);
 }
 
-fn present_layers(
-    s: i32,
-    level: Option<u8>,
-    charging: bool,
-    asleep: bool,
-    style: &Style,
-) -> Vec<Layer> {
+fn present_layers(s: i32, level: Option<u8>, charging: bool, asleep: bool) -> Vec<Layer> {
     let text = match level {
-        Some(l) => label(l, style),
+        Some(l) => label(l),
         None => "?".to_owned(),
     };
     let color = match level {
         Some(l) if !asleep => bucket(l.min(100)).color(),
         _ => COLOR_INACTIVE,
     };
-    let layout = layout_text(&text, s, charging || asleep);
+    let layout = layout_text(&text, s, asleep, charging);
+
+    let mut layers = Vec::new();
+    if let Some(r) = layout.bolt {
+        let mut m = Mask::new(s);
+        draw_bolt(&mut m, r);
+        layers.push(Layer {
+            shapes: vec![(m, COLOR_BOLT)],
+            outline: COLOR_OUTLINE,
+        });
+    }
+
+    if let Some(band) = layout.band {
+        let x = band.x + (band.w - zz_width(band.h)) / 2;
+        let mut m = Mask::new(s);
+        draw_zz(&mut m, x, band.y, band.h);
+        layers.push(Layer {
+            shapes: vec![(m, COLOR_ZZ)],
+            outline: COLOR_OUTLINE,
+        });
+    }
 
     let mut digits = Mask::new(s);
     for &(c, x) in &layout.glyphs {
         layout.metrics.draw(c, x, layout.y, &mut digits);
     }
-    let mut shapes = vec![(digits, color)];
-
-    if let Some(band) = layout.band {
-        let bh = band.h;
-        let mut items: Vec<i32> = Vec::new(); // widths, in drawing order
-        if charging {
-            items.push(bolt_width(bh));
-        }
-        if asleep {
-            items.push(zz_width(bh));
-        }
-        let spacing = 2;
-        let total: i32 = items.iter().sum::<i32>() + spacing * (items.len() as i32 - 1);
-        let mut x = band.x + (band.w - total) / 2;
-        if charging {
-            let mut m = Mask::new(s);
-            let w = bolt_width(bh);
-            draw_bolt(&mut m, Rect::new(x, band.y, w, bh));
-            shapes.push((m, COLOR_BOLT));
-            x += w + spacing;
-        }
-        if asleep {
-            let mut m = Mask::new(s);
-            draw_zz(&mut m, x, band.y, bh);
-            shapes.push((m, COLOR_ZZ));
-        }
-    }
-    vec![Layer { shapes }]
+    let outline = if charging {
+        COLOR_CHARGING_OUTLINE
+    } else {
+        COLOR_OUTLINE
+    };
+    layers.push(Layer {
+        shapes: vec![(digits, color)],
+        outline,
+    });
+    layers
 }
 
 /// Greyed mouse outline crossed by a red slash.
@@ -650,7 +667,7 @@ fn disconnected_layers(s: i32) -> Vec<Layer> {
 
     let stadium = |x: f32, y: f32, inset: f32| {
         let r = bw / 2.0 - inset;
-        let cx = x.clamp(x0 + bw / 2.0, x0 + bw / 2.0);
+        let cx = x0 + bw / 2.0;
         let cy = y.clamp(y0 + bw / 2.0, y0 + bh - bw / 2.0);
         let (dx, dy) = (x - cx, y - cy);
         dx * dx + dy * dy <= r * r
@@ -668,9 +685,11 @@ fn disconnected_layers(s: i32) -> Vec<Layer> {
     vec![
         Layer {
             shapes: vec![(body, COLOR_INACTIVE)],
+            outline: COLOR_OUTLINE,
         },
         Layer {
             shapes: vec![(slash, COLOR_LOW)],
+            outline: COLOR_OUTLINE,
         },
     ]
 }
@@ -689,6 +708,14 @@ mod tests {
 
     const SIZES: [u32; 4] = [22, 24, 32, 48];
 
+    fn present(level: Option<u8>, charging: bool, asleep: bool) -> IconState {
+        IconState::Present {
+            level,
+            charging,
+            asleep,
+        }
+    }
+
     #[test]
     fn colour_buckets_follow_thresholds() {
         assert_eq!(bucket(100), LevelBucket::High);
@@ -701,56 +728,64 @@ mod tests {
 
     #[test]
     fn labels() {
-        let letter = Style::default();
-        let digits = Style {
-            full_label: FullLabel::Digits,
-        };
-        assert_eq!(label(7, &letter), "7");
-        assert_eq!(label(42, &letter), "42");
-        assert_eq!(label(100, &letter), "F");
-        assert_eq!(label(100, &digits), "100");
-        assert_eq!(label(250, &digits), "100");
+        assert_eq!(label(7), "7");
+        assert_eq!(label(42), "42");
+        assert_eq!(label(100), "100");
+        assert_eq!(label(250), "100");
     }
 
     #[test]
     fn every_glyph_has_a_shape() {
         let m = GlyphMetrics::with_width(9, 14);
-        for c in "0123456789F?".chars() {
+        for c in "0123456789?".chars() {
             assert!(!m.rects(c).is_empty(), "{c}");
         }
     }
 
     #[test]
+    fn glyph_metrics_never_panic_on_tiny_widths() {
+        for w in -2..=4 {
+            let m = GlyphMetrics::with_width(w, 5);
+            assert!(m.t >= 1, "{m:?}");
+        }
+        for bh in -2..=3 {
+            let (big, small) = zz_sizes(bh);
+            assert!(big >= 3 && small >= 3);
+        }
+    }
+
+    #[test]
     fn text_layout_fits_with_room_for_outline() {
-        for style in [
-            Style::default(),
-            Style {
-                full_label: FullLabel::Digits,
-            },
-        ] {
-            for s in SIZES.iter().map(|&s| s as i32).chain(16..=64) {
-                let texts = (0..=100u8)
-                    .map(|l| label(l, &style))
-                    .chain(["?".to_owned()]);
-                for text in texts {
-                    for band in [false, true] {
-                        let l = layout_text(&text, s, band);
+        for s in SIZES.iter().map(|&s| s as i32).chain(MIN_SIZE as i32..=64) {
+            let texts = (0..=100u8).map(label).chain(["?".to_owned()]);
+            for text in texts {
+                for band in [false, true] {
+                    let plain = layout_text(&text, s, band, false);
+                    for bolt in [false, true] {
+                        let l = layout_text(&text, s, band, bolt);
+                        let ctx = format!("{text:?} at {s}px (band {band}, bolt {bolt})");
                         let b = l.bounds;
                         assert!(
                             b.x >= 1 && b.y >= 1 && b.right() < s && b.bottom() < s,
-                            "{text:?} at {s}px (band {band}): {b:?}"
+                            "{ctx}: {b:?}"
                         );
                         let m = l.metrics;
-                        assert!(m.w - 2 * m.t >= 1, "no counter: {text:?} at {s}px {m:?}");
-                        assert!(m.h - 3 * m.t >= 2, "no counter: {text:?} at {s}px {m:?}");
+                        assert!(m.w - 2 * m.t >= 1, "no counter: {ctx} {m:?}");
+                        assert!(m.h - 3 * m.t >= 2, "no counter: {ctx} {m:?}");
+                        // Charging keeps the digits' height.
+                        assert_eq!(m.h, plain.metrics.h, "{ctx}");
                         // Glyphs never touch: the outline separates them.
                         for pair in l.glyphs.windows(2) {
                             let (c, x) = pair[0];
-                            assert!(x + m.advance(c) < pair[1].1);
+                            assert!(x + m.advance(c) < pair[1].1, "{ctx}");
+                        }
+                        if let Some(r) = l.bolt {
+                            assert!(r.x >= 0 && r.right() < b.x, "{ctx}: bolt {r:?}");
+                            assert!(r.y >= 1 && r.bottom() < s && r.w >= 4, "{ctx}");
                         }
                         if let Some(r) = l.band {
-                            assert!(r.y >= 1 && r.bottom() < l.y && r.h >= 5);
-                            assert!(bolt_width(r.h) + 2 + zz_width(r.h) <= r.w);
+                            assert!(r.y >= 1 && r.bottom() < l.y && r.h >= 5, "{ctx}");
+                            assert!(zz_width(r.h) <= r.w, "{ctx}");
                         }
                     }
                 }
@@ -760,10 +795,12 @@ mod tests {
 
     #[test]
     fn two_digits_are_readable_at_22px() {
-        let l = layout_text("88", 22, false);
+        let l = layout_text("88", 22, false, false);
         assert!(l.metrics.w >= 8 && l.metrics.h >= 13, "{:?}", l.metrics);
-        let l = layout_text("88", 22, true);
+        let l = layout_text("88", 22, true, false);
         assert!(l.metrics.w >= 8 && l.metrics.h >= 11, "{:?}", l.metrics);
+        let l = layout_text("88", 22, false, true);
+        assert!(l.metrics.w >= 6 && l.metrics.h >= 13, "{:?}", l.metrics);
     }
 
     #[test]
@@ -782,11 +819,6 @@ mod tests {
 
     #[test]
     fn render_uses_level_colours_and_stays_transparent_at_corners() {
-        let present = |level, charging, asleep| IconState::Present {
-            level,
-            charging,
-            asleep,
-        };
         for &s in &SIZES {
             let p = render(&present(Some(78), false, false), s);
             assert_eq!(
@@ -805,10 +837,63 @@ mod tests {
                 COLOR_LOW
             ));
             let charging = render(&present(Some(5), true, false), s);
-            assert!(has_colour(&charging, COLOR_BOLT));
+            assert!(has_colour(&charging, COLOR_BOLT) && has_colour(&charging, COLOR_LOW));
+            assert_eq!(charging.pixel(0, 0)[3], 0);
             let asleep = render(&present(Some(78), false, true), s);
             assert!(has_colour(&asleep, COLOR_ZZ) && has_colour(&asleep, COLOR_INACTIVE));
             assert!(!has_colour(&asleep, COLOR_HIGH));
+        }
+    }
+
+    #[test]
+    fn charging_digits_have_a_yellow_outline() {
+        for &s in &SIZES {
+            let l = layout_text("42", s as i32, false, true);
+            let p = render(&present(Some(42), true, false), s);
+            // Pixel just right of the last glyph is its outline.
+            let x = l.bounds.right() as u32;
+            let y = (l.y + l.metrics.h / 2) as u32;
+            assert_eq!(p.pixel(x, y), COLOR_CHARGING_OUTLINE, "{s}px");
+            let p = render(&present(Some(42), false, false), s);
+            assert!(!has_colour(&p, COLOR_CHARGING_OUTLINE), "{s}px");
+        }
+    }
+
+    #[test]
+    fn tiny_sizes_render_at_min_size() {
+        for size in 0..MIN_SIZE {
+            let p = render(&present(Some(100), true, true), size);
+            assert_eq!((p.width, p.height), (MIN_SIZE, MIN_SIZE));
+        }
+    }
+
+    #[test]
+    fn render_sweep_never_panics() {
+        let small: Vec<u32> = (9..=48).collect();
+        let large = [64, 96, 128, 256];
+        let all_levels: Vec<Option<u8>> = (0..=100).map(Some).chain([None]).collect();
+        let some_levels = [None, Some(0), Some(5), Some(42), Some(99), Some(100)];
+        let combos = [(false, false), (true, false), (false, true), (true, true)];
+        let cases = small
+            .iter()
+            .flat_map(|&s| all_levels.iter().map(move |&l| (s, l)))
+            .chain(
+                large
+                    .iter()
+                    .flat_map(|&s| some_levels.iter().map(move |&l| (s, l))),
+            );
+        for (size, level) in cases {
+            for (charging, asleep) in combos {
+                let p = render(&present(level, charging, asleep), size);
+                let side = size.max(MIN_SIZE);
+                assert_eq!((p.width, p.height), (side, side));
+                assert_eq!(p.data.len(), (side * side * 4) as usize);
+                assert!(p.data.as_chunks::<4>().0.iter().any(|px| px[3] == 0xFF));
+            }
+        }
+        for size in [9, 16, 22, 256] {
+            let p = render(&IconState::Disconnected, size);
+            assert_eq!(p.data.len(), (p.width * p.height * 4) as usize);
         }
     }
 }

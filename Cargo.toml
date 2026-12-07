@@ -2,6 +2,7 @@
 name = "wlmouse-tray"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 description = "Battery level of a WLMOUSE Beast Max mouse in the KDE Plasma system tray"
 
