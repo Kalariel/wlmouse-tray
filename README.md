@@ -45,7 +45,7 @@ la règle udev ci-dessous).
 2. Installer le service systemd utilisateur, qui lance le démon avec la
    session graphique (Plasma 6 atteint `graphical-session.target`) et le
    relance en cas de plantage. Quitter d'abord toute instance lancée à la
-   main (menu → « Quitter »), sinon deux icônes s'affichent :
+   main (clic droit → « Quitter »), sinon deux icônes s'affichent :
 
    ```sh
    mkdir -p ~/.config/systemd/user
@@ -65,7 +65,7 @@ la règle udev ci-dessous).
    ```
 
    (`systemctl --user status wlmouse-tray` pour l'état du service.)
-   Menu → « Quitter » arrête le démon sans qu'il soit relancé ; il revient à
+   Clic droit → « Quitter » arrête le démon sans qu'il soit relancé ; il revient à
    la session suivante, ou avec `systemctl --user start wlmouse-tray`.
 
 Pour mettre à jour : relancer `cargo install --path . --locked`, puis
@@ -165,7 +165,7 @@ cargo run --release -- --demo
 ```
 
 Sous 20 % hors charge, l'élément passe en statut « NeedsAttention ».
-Menu → « Quitter » pour arrêter.
+Clic droit → « Quitter » pour arrêter.
 
 Le mode `--simulado` branche le vrai code de lecture de la batterie sur la souris
 simulée de `wlmouse-core`, dont l'état change toutes les 2 secondes (82 %,

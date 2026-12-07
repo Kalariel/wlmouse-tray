@@ -4,7 +4,7 @@
 //!
 //! | byte 1 | meaning            | payload                                  |
 //! |--------|--------------------|------------------------------------------|
-//! | `0x01` | DPI stage (button) | `[2]` = stage, 1-based                   |
+//! | `0x01` | DPI stage (button) | `[2]` = stage, 1-based, then X, Y (BE16) |
 //! | `0x02` | active profile     | `[2]` = profile, 1-based (1..=`PERFIS`)  |
 //! | `0x03` | battery            | `[3]` = level %, `[4] == 1` charging     |
 //! | `0x04` | DPI stage          | `[3]` = stage, 1-based                   |
@@ -71,41 +71,6 @@ impl Event {
             Event::Link { awake: true } => Some(Poll::Woke),
             Event::Profile(_) | Event::DpiStage(_) | Event::Other(_) => None,
         }
-    }
-}
-
-/// What the tray does not show yet but a future menu will (profile, DPI),
-/// as last notified by the mouse. `None` until a notification arrives.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MouseInfo {
-    /// Active profile, 1-based.
-    pub profile: Option<u8>,
-    /// Active DPI stage, 1-based.
-    pub dpi_stage: Option<u8>,
-}
-
-impl MouseInfo {
-    /// Nothing notified yet.
-    pub const NONE: MouseInfo = MouseInfo {
-        profile: None,
-        dpi_stage: None,
-    };
-
-    /// Folds `event` in. Returns whether anything changed.
-    pub fn apply(&mut self, event: &Event) -> bool {
-        let before = *self;
-        match *event {
-            Event::Profile(p) => {
-                self.profile = Some(p);
-                // Each profile has its own DPI stages: unknown until told.
-                if before.profile != Some(p) {
-                    self.dpi_stage = None;
-                }
-            }
-            Event::DpiStage(s) => self.dpi_stage = Some(s),
-            Event::Battery { .. } | Event::Link { .. } | Event::Other(_) => {}
-        }
-        *self != before
     }
 }
 
@@ -197,12 +162,6 @@ mod tests {
             decode(&report(&[0x02, 0x09])),
             Some(Event::Profile(PERFIS as u8))
         );
-        // So nothing reaches the menu info.
-        let mut info = MouseInfo::NONE;
-        for r in [[0x02, 0x00], [0x01, 0x00]] {
-            assert!(!info.apply(&decode(&report(&r)).unwrap()));
-        }
-        assert_eq!(info, MouseInfo::NONE);
     }
 
     #[test]
@@ -232,26 +191,6 @@ mod tests {
         assert_eq!(Event::Profile(1).reading(), None);
         assert_eq!(Event::DpiStage(1).reading(), None);
         assert_eq!(Event::Other(0x22).reading(), None);
-    }
-
-    #[test]
-    fn mouse_info() {
-        let mut info = MouseInfo::default();
-        assert!(info.apply(&Event::DpiStage(2)));
-        assert!(!info.apply(&Event::DpiStage(2)));
-        assert!(info.apply(&Event::Profile(1)));
-        assert_eq!(
-            info,
-            MouseInfo {
-                profile: Some(1),
-                dpi_stage: None
-            }
-        );
-        assert!(info.apply(&Event::DpiStage(4)));
-        // Same profile again keeps the stage.
-        assert!(!info.apply(&Event::Profile(1)));
-        assert_eq!(info.dpi_stage, Some(4));
-        assert!(!info.apply(&Event::Link { awake: true }));
     }
 
     #[test]

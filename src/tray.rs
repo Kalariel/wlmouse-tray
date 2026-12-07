@@ -15,7 +15,7 @@ use ksni::{Category, Icon, Status, ToolTip};
 
 use crate::device_worker::Refresher;
 use crate::icon::{self, IconState};
-use crate::vendor_events::MouseInfo;
+use crate::mouse_settings::MouseSettings;
 
 /// Name shown as the item title and in the tooltip / menu.
 pub const DEVICE_NAME: &str = "Beast Max";
@@ -26,13 +26,14 @@ pub const DEVICE_NAME: &str = "Beast Max";
 pub const ICON_SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
 
 /// Everything the tray displays. The device worker builds one of these per
-/// poll or event; new fields (polling rate...) go here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// poll or event.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayState {
     pub device: IconState,
-    /// Profile / DPI stage as notified by the mouse. Not shown yet (future
-    /// menu).
-    pub info: MouseInfo,
+    /// Profile, DPI and polling settings, as last read from the mouse (and
+    /// followed through its DPI notifications). `None` until read, when the
+    /// read failed, and once the mouse is gone. Not shown yet (future menu).
+    pub settings: Option<MouseSettings>,
 }
 
 impl TrayState {
@@ -43,7 +44,7 @@ impl TrayState {
             charging: false,
             asleep: false,
         },
-        info: MouseInfo::NONE,
+        settings: None,
     };
 
     /// Short French description of the state, without the device name
@@ -108,8 +109,8 @@ pub struct BeastTray {
 impl BeastTray {
     pub fn new(state: TrayState, quit: Sender<()>) -> Self {
         BeastTray {
-            state,
             icons: render_icons(&state.device),
+            state,
             quit,
             refresh: None,
         }
@@ -265,7 +266,7 @@ mod tests {
                 charging,
                 asleep,
             },
-            info: MouseInfo::NONE,
+            settings: None,
         }
     }
 
@@ -289,7 +290,7 @@ mod tests {
         assert_eq!(
             TrayState {
                 device: IconState::Disconnected,
-                info: MouseInfo::NONE,
+                settings: None,
             }
             .summary(),
             "souris non détectée"
@@ -314,7 +315,7 @@ mod tests {
         assert!(!present(None, false, false).needs_attention());
         assert!(!TrayState {
             device: IconState::Disconnected,
-            info: MouseInfo::NONE,
+            settings: None,
         }
         .needs_attention());
     }
@@ -337,7 +338,7 @@ mod tests {
         let mut tray = BeastTray::new(TrayState::UNKNOWN, tx);
         let before = tray.icon_pixmap();
         let low = present(Some(5), false, false);
-        tray.set_state(low);
+        tray.set_state(low.clone());
         assert_eq!(tray.state, low);
         assert_ne!(tray.icon_pixmap()[0].data, before[0].data);
         assert_eq!(tray.status(), Status::NeedsAttention);

@@ -4,6 +4,7 @@ mod command_lock;
 mod demo;
 mod device_worker;
 mod icon;
+mod mouse_settings;
 mod notify;
 mod tray;
 mod vendor_events;
@@ -71,12 +72,12 @@ fn main() -> ExitCode {
     let mode = chosen.unwrap_or(Mode::Real);
 
     let initial = match mode {
-        Mode::Demo => demo::STATES[0],
+        Mode::Demo => demo::STATES[0].clone(),
         _ => TrayState::UNKNOWN,
     };
 
     let (quit_tx, quit_rx) = mpsc::channel();
-    let tray = match TrayHandle::spawn(initial, quit_tx) {
+    let tray = match TrayHandle::spawn(initial.clone(), quit_tx) {
         Ok(tray) => tray,
         Err(e) => {
             eprintln!("wlmouse-tray : impossible de créer l'icône de notification : {e}");
@@ -132,7 +133,7 @@ fn main() -> ExitCode {
     let mut tick = || match mode {
         Mode::Demo => {
             step = (step + 1) % demo::STATES.len();
-            tray.set_state(demo::STATES[step])
+            tray.set_state(demo::STATES[step].clone())
         }
         Mode::Simulado => {
             step = (step + 1) % demo::SIM_SCENARIO.len();

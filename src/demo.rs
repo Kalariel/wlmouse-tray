@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::device_worker::{SimulatedMouse, Timing};
 use crate::icon::IconState;
 use crate::tray::TrayState;
-use crate::vendor_events::{self, MouseInfo};
+use crate::vendor_events;
 
 /// Delay between two demo states.
 pub const STEP: Duration = Duration::from_secs(2);
@@ -19,7 +19,7 @@ const fn present(level: Option<u8>, charging: bool, asleep: bool) -> TrayState {
             charging,
             asleep,
         },
-        info: MouseInfo::NONE,
+        settings: None,
     }
 }
 
@@ -33,7 +33,7 @@ pub const STATES: [TrayState; 8] = [
     present(Some(42), false, true),
     TrayState {
         device: IconState::Disconnected,
-        info: MouseInfo::NONE,
+        settings: None,
     },
     TrayState::UNKNOWN,
 ];

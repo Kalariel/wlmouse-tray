@@ -64,6 +64,24 @@
 //! every [`Timing::retry`] meanwhile). Refreshes asked before the end of
 //! the last command are already answered by it, and pending ones collapse
 //! into a single poll.
+//!
+//! # Settings
+//!
+//! The profile, DPI and polling settings ([`MouseSettings`]) are read in the
+//! same guarded command as the battery, right after it and only when it
+//! found the mouse awake ([`read_at`]):
+//!
+//! - everything, profile names included, at the start of a session and on a
+//!   refresh ([`Scope::All`]);
+//! - the active profile, its DPI stages and polling rate when the mouse
+//!   notifies a profile change, or a DPI stage outside the known table
+//!   ([`Scope::Active`]); a known stage is applied from the event alone;
+//! - everything at the next poll while they are unknown (mouse asleep at
+//!   the start of the session, or the last read failed).
+//!
+//! Other polls (fallback, wake-up) only read the battery. A settings read
+//! that fails leaves them unknown (`None`) without touching the battery
+//! reading of the same command.
 
 use std::fs;
 use std::io;
@@ -82,8 +100,9 @@ use wlmouse_core::transport::{self, Ligacao, Transport};
 
 use crate::command_lock::{CommandLock, LockGuard};
 use crate::icon::IconState;
+use crate::mouse_settings::{self, MouseSettings, Scope};
 use crate::tray::{TrayHandle, TrayState};
-use crate::vendor_events::{self, Event, MouseInfo};
+use crate::vendor_events::{self, Event};
 
 /// Environment variable enabling the debug log on stderr (raw event reports,
 /// poll results, sessions). Any non-empty value other than `0`.
@@ -136,7 +155,8 @@ pub struct Timing {
     /// picks it (cable plugged in or pulled out, receiver removed...).
     pub rediscover: Duration,
     /// Poll this long after the mouse reports waking up, to refresh the
-    /// level and charging flag (unless a battery event comes first).
+    /// level and charging flag (unless a battery event comes first); also
+    /// the delay before re-reading the settings after a profile event.
     pub wake: Duration,
     /// Shortest delay between two commands, even across sessions.
     pub min_gap: Duration,
@@ -208,10 +228,10 @@ pub fn next_state(prev: TrayState, poll: &Poll) -> TrayState {
             asleep: false,
         },
         Poll::Absent => {
-            // Profile / DPI may change while away.
+            // Settings may change while away.
             return TrayState {
                 device: IconState::Disconnected,
-                info: MouseInfo::NONE,
+                settings: None,
             };
         }
         Poll::Failed(_) => prev.device,
@@ -598,16 +618,53 @@ impl EventSource for SimulatedEvents {
 
 /// One poll of the device discovery picked: open, read the battery once,
 /// close.
+#[cfg(test)]
 pub fn poll_at(connector: &mut dyn Connector, found: &Found) -> Poll {
+    read_at(connector, found, None, None).poll
+}
+
+/// What one command brought back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub poll: Poll,
+    /// `None`: not read (not asked, or the mouse is not awake). An error is
+    /// a French message.
+    pub settings: Option<Result<MouseSettings, String>>,
+}
+
+/// One command on the device discovery picked: open, read the battery,
+/// then the settings within `scope` if asked and the mouse answered awake,
+/// close. Known profile `names` are reused for [`Scope::Active`].
+pub fn read_at(
+    connector: &mut dyn Connector,
+    found: &Found,
+    scope: Option<Scope>,
+    names: Option<&[String; wlmouse_core::model::PERFIS]>,
+) -> Reading {
     let mut device = match connector.open(found) {
         Ok(device) => device,
         // The node vanished between discovery and open.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Poll::Absent,
-        Err(e) => return Poll::Failed(open_error("la souris", &e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Reading {
+                poll: Poll::Absent,
+                settings: None,
+            }
+        }
+        Err(e) => {
+            return Reading {
+                poll: Poll::Failed(open_error("la souris", &e)),
+                settings: None,
+            }
+        }
     };
-    let result = device.bateria();
-    drop(device);
-    classify(result)
+    let poll = classify(device.bateria());
+    let awake = matches!(poll, Poll::Battery { .. } | Poll::Woke);
+    let settings = scope.filter(|_| awake).map(|scope| {
+        let names = names.filter(|_| scope == Scope::Active);
+        mouse_settings::read(&mut device, found.link, names)
+            .map_err(|e| format!("lecture des réglages : {e}"))
+    });
+    Reading { poll, settings }
 }
 
 /// Where the worker sends states. Returns `false` once the receiver is gone,
@@ -658,10 +715,13 @@ impl Refresher {
     }
 }
 
-/// The running worker thread.
+/// The running worker thread. Dropping it asks the thread to stop without
+/// waiting (a [`Refresher`] keeps the channel open, so a drop alone would
+/// not end it); [`Worker::stop`] also waits.
 pub struct Worker {
     commands: Sender<Command>,
-    thread: JoinHandle<()>,
+    /// `None` once joined by [`Worker::stop`].
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -686,11 +746,15 @@ impl Worker {
                     last_error: None,
                     last_poll: None,
                     refresh_pending: false,
+                    settings_wanted: None,
                     lock_warned: false,
                 };
                 run.main();
             })?;
-        Ok(Worker { commands, thread })
+        Ok(Worker {
+            commands,
+            thread: Some(thread),
+        })
     }
 
     /// A handle asking this worker for a poll (left click on the icon).
@@ -703,11 +767,20 @@ impl Worker {
     /// Asks the worker to stop and waits for it. Takes at most one
     /// [`STOP_SLICE`] while listening, or the end of a poll in progress (at
     /// most ~0.5 s, the "asleep" timeout of `wlmouse-core`).
-    pub fn stop(self) {
+    pub fn stop(mut self) {
         let _ = self.commands.send(Command::Stop);
-        if self.thread.join().is_err() {
-            eprintln!("wlmouse-tray : le fil de lecture de la souris a paniqué");
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                eprintln!("wlmouse-tray : le fil de lecture de la souris a paniqué");
+            }
         }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // After `stop`, the thread is gone: the send fails, harmlessly.
+        let _ = self.commands.send(Command::Stop);
     }
 }
 
@@ -747,6 +820,8 @@ struct Run<C, S> {
     lock_warned: bool,
     /// A refresh was asked and no command went out since.
     refresh_pending: bool,
+    /// Settings to read at the next command that finds the mouse awake.
+    settings_wanted: Option<Scope>,
 }
 
 impl<C: Connector, S: StateSink> Run<C, S> {
@@ -776,18 +851,15 @@ impl<C: Connector, S: StateSink> Run<C, S> {
 
     /// Folds `poll` into the state and pushes it if it changed.
     fn apply(&mut self, poll: &Poll) -> Flow {
-        if let Poll::Failed(msg) = poll {
-            self.error(msg.clone());
-        } else if poll.answered() {
-            self.last_error = None;
-        }
-        let next = next_state(self.state, poll);
-        self.push(next)
+        self.apply_reading(Reading {
+            poll: poll.clone(),
+            settings: None,
+        })
     }
 
     fn push(&mut self, next: TrayState) -> Flow {
         if next != self.state {
-            if !self.sink.push(next) {
+            if !self.sink.push(next.clone()) {
                 return Flow::Quit;
             }
             self.state = next;
@@ -875,6 +947,8 @@ impl<C: Connector, S: StateSink> Run<C, S> {
         let now = Instant::now();
         let mut next_poll = now;
         let mut next_find = now + self.timing.rediscover;
+        // Another device, maybe other settings: read them all.
+        self.settings_wanted = Some(Scope::All);
 
         loop {
             let now = Instant::now();
@@ -899,18 +973,21 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                 } else if let Some(guard) = self.take_lock() {
                     busy_reported = false;
                     lock_busy_reported = false;
-                    let poll = poll_at(&mut self.connector, found);
+                    let scope = self.settings_scope();
+                    let names = self.state.settings.as_ref().map(|s| &s.profile_names);
+                    let reading = read_at(&mut self.connector, found, scope, names);
                     drop(guard);
                     self.last_poll = Some(Instant::now());
                     // Answered (asleep included) or not: no retry for it.
                     self.refresh_pending = false;
+                    let poll = reading.poll.clone();
                     debug!("lecture : {poll:?}");
                     let answered = poll.answered();
                     if poll == Poll::Absent {
                         // Gone, or about to be: check at once.
                         next_find = now;
                     }
-                    if let Flow::Quit = self.apply(&poll) {
+                    if let Flow::Quit = self.apply_reading(reading) {
                         return Flow::Quit;
                     }
                     // Awake but no level yet (a 0 reading): no link event
@@ -981,8 +1058,10 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     let Some(event) = event else { continue };
                     let now = Instant::now();
                     match event {
-                        // A pending refresh still goes out.
-                        Event::Battery { .. } if !self.refresh_pending => {
+                        // A pending refresh or settings read still goes out.
+                        Event::Battery { .. }
+                            if !self.refresh_pending && self.settings_wanted.is_none() =>
+                        {
                             next_poll = now + self.timing.fallback;
                         }
                         // Refresh only what the wake-up leaves unknown: a
@@ -994,6 +1073,12 @@ impl<C: Connector, S: StateSink> Run<C, S> {
                     }
                     if let Flow::Quit = self.event(&event) {
                         return Flow::Quit;
+                    }
+                    if self.settings_wanted.is_some()
+                        && matches!(event, Event::Profile(_) | Event::DpiStage(_))
+                    {
+                        // Let the mouse settle on its new profile first.
+                        next_poll = next_poll.min(now + self.timing.wake);
                     }
                 }
                 Err(e) => {
@@ -1038,19 +1123,74 @@ impl<C: Connector, S: StateSink> Run<C, S> {
         }
     }
 
+    /// What the next command reads besides the battery: what was asked,
+    /// everything on a refresh, everything while unknown.
+    fn settings_scope(&self) -> Option<Scope> {
+        let refresh = self.refresh_pending.then_some(Scope::All);
+        let unknown = self.state.settings.is_none().then_some(Scope::All);
+        [self.settings_wanted, refresh, unknown]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+
+    /// Folds the result of a command into the state, battery and settings
+    /// at once (a single push).
+    fn apply_reading(&mut self, reading: Reading) -> Flow {
+        let poll = reading.poll;
+        if let Poll::Failed(msg) = &poll {
+            self.error(msg.clone());
+        } else if poll.answered() {
+            self.last_error = None;
+        }
+        let mut next = next_state(self.state.clone(), &poll);
+        if let Some(settings) = reading.settings {
+            // Read, or tried: not asked again until something changes.
+            self.settings_wanted = None;
+            match settings {
+                Ok(settings) => {
+                    debug!("réglages : {}", settings.describe());
+                    next.settings = Some(settings);
+                }
+                Err(msg) => {
+                    self.error(msg);
+                    next.settings = None;
+                }
+            }
+        }
+        self.push(next)
+    }
+
     /// Folds a decoded event into the state.
     fn event(&mut self, event: &Event) -> Flow {
         if let Some(reading) = event.reading() {
             return self.apply(&reading);
         }
-        let mut next = self.state;
-        if next.info.apply(event) {
-            debug!(
-                "profil {:?}, palier DPI {:?}",
-                next.info.profile, next.info.dpi_stage
-            );
+        let mut next = self.state.clone();
+        match *event {
+            Event::DpiStage(stage) => {
+                let applied = next
+                    .settings
+                    .as_mut()
+                    .is_some_and(|s| s.set_dpi_stage(stage));
+                if applied {
+                    debug!("palier DPI {stage}");
+                } else {
+                    // Unknown settings or table: read them.
+                    self.want_settings(Scope::Active);
+                }
+            }
+            // Its DPI stages and polling rate come with it: read them before
+            // showing anything.
+            Event::Profile(_) => self.want_settings(Scope::Active),
+            Event::Battery { .. } | Event::Link { .. } | Event::Other(_) => {}
         }
         self.push(next)
+    }
+
+    fn want_settings(&mut self, scope: Scope) {
+        debug!("relecture des réglages demandée : {scope:?}");
+        self.settings_wanted = self.settings_wanted.max(Some(scope));
     }
 }
 
@@ -1065,13 +1205,13 @@ mod tests {
                 charging,
                 asleep,
             },
-            info: MouseInfo::NONE,
+            settings: None,
         }
     }
 
     const DISCONNECTED: TrayState = TrayState {
         device: IconState::Disconnected,
-        info: MouseInfo::NONE,
+        settings: None,
     };
 
     const FAST_TEMPOS: Tempos = Tempos {
@@ -1108,6 +1248,12 @@ mod tests {
 
     fn link(awake: bool) -> Vec<u8> {
         vec![4, 0x06, awake as u8, 0, 0, 0, 0, 0, 0]
+    }
+
+    /// DPI button: `04 01 <stage> <X BE16> <Y BE16>`, stage 1-based.
+    fn dpi(stage: u8, value: u16) -> Vec<u8> {
+        let [hi, lo] = value.to_be_bytes();
+        vec![4, 0x01, stage, hi, lo, hi, lo, 0, 0]
     }
 
     const FAST: Timing = Timing {
@@ -1163,7 +1309,7 @@ mod tests {
             DISCONNECTED,
             present(Some(5), false, true),
         ] {
-            assert_eq!(next_state(prev, &failed), prev);
+            assert_eq!(next_state(prev.clone(), &failed), prev);
         }
         // Out-of-range levels are clamped.
         assert_eq!(
@@ -1193,15 +1339,15 @@ mod tests {
             next_state(DISCONNECTED, &Poll::Woke),
             present(None, false, false)
         );
-        // Profile / DPI survive readings, not a disconnection.
-        let mut with_info = present(Some(40), false, false);
-        with_info.info = MouseInfo {
-            profile: Some(2),
-            dpi_stage: Some(3),
-        };
-        let after = next_state(with_info, &Poll::Asleep);
-        assert_eq!(after.info, with_info.info);
-        assert_eq!(next_state(with_info, &Poll::Absent), DISCONNECTED);
+        // Settings survive readings, not a disconnection.
+        let mut with_settings = present(Some(40), false, false);
+        with_settings.settings = Some(MouseSettings {
+            profile: 1,
+            ..MouseSettings::default()
+        });
+        let after = next_state(with_settings.clone(), &Poll::Asleep);
+        assert_eq!(after.settings, with_settings.settings);
+        assert_eq!(next_state(with_settings, &Poll::Absent), DISCONNECTED);
     }
 
     #[test]
@@ -1268,8 +1414,8 @@ mod tests {
         let mut sim = sim();
         let mut state = TrayState::UNKNOWN;
         let mut step = |sim: &mut SimulatedMouse| {
-            state = next_state(state, &poll_once(sim));
-            state
+            state = next_state(state.clone(), &poll_once(sim));
+            state.clone()
         };
 
         // Default simulated mouse: 82 %, not charging.
@@ -1331,9 +1477,17 @@ mod tests {
     }
 
     /// Receives the next pushed state, failing the test after 5 s.
-    fn recv(rx: &mpsc::Receiver<TrayState>) -> TrayState {
+    fn recv_full(rx: &mpsc::Receiver<TrayState>) -> TrayState {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("worker pushed no state")
+    }
+
+    /// Same, without the settings: for the tests about the battery.
+    fn recv(rx: &mpsc::Receiver<TrayState>) -> TrayState {
+        TrayState {
+            settings: None,
+            ..recv_full(rx)
+        }
     }
 
     #[test]
@@ -1375,15 +1529,12 @@ mod tests {
         sim.emit(&link(true));
         assert_eq!(recv(&rx), present(Some(93), false, false));
 
-        // Profile and DPI land in the state; other reports are ignored.
+        // A known DPI stage lands in the state; other reports are ignored.
         sim.emit(&[1, 0xe9, 0]);
-        sim.emit(&[4, 0x02, 2, 0, 0, 0, 0, 0, 0]);
-        let mut expected = present(Some(93), false, false);
-        expected.info.profile = Some(2);
-        assert_eq!(recv(&rx), expected);
-        sim.emit(&[4, 0x01, 3, 0, 0, 0, 0, 0, 0]);
-        expected.info.dpi_stage = Some(3);
-        assert_eq!(recv(&rx), expected);
+        sim.emit(&dpi(4, 3200));
+        let state = recv_full(&rx);
+        assert_eq!(state.device, present(Some(93), false, false).device);
+        assert_eq!(state.settings.map(|s| s.dpi_active), Some(3));
 
         // Unplugged: the hang-up ends the session at once.
         sim.set_plugged(false);
@@ -1488,7 +1639,7 @@ mod tests {
         // The next change cannot be delivered: the thread returns by itself.
         sim.set_plugged(false);
         let t0 = Instant::now();
-        while !worker.thread.is_finished() {
+        while !worker.thread.as_ref().is_some_and(|t| t.is_finished()) {
             assert!(t0.elapsed() < Duration::from_secs(5), "worker kept running");
             thread::sleep(Duration::from_millis(5));
         }
@@ -1512,6 +1663,8 @@ mod tests {
         opens: Arc<std::sync::atomic::AtomicUsize>,
         /// Set when a command was sent while the lock was free.
         unlocked_command: Arc<AtomicBool>,
+        /// When each command started.
+        opened_at: Arc<Mutex<Vec<Instant>>>,
     }
 
     impl Probe {
@@ -1521,6 +1674,7 @@ mod tests {
                 lock: lock.clone(),
                 opens: Arc::default(),
                 unlocked_command: Arc::default(),
+                opened_at: Arc::default(),
             }
         }
     }
@@ -1531,6 +1685,7 @@ mod tests {
         }
 
         fn open(&mut self, found: &Found) -> io::Result<Device> {
+            lock(&self.opened_at).push(Instant::now());
             self.opens.fetch_add(1, Ordering::SeqCst);
             // The worker must hold the lock now: taking it must fail.
             if let Ok(Some(_)) = self.lock.try_acquire() {
@@ -1726,8 +1881,8 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(5), "no first poll");
             thread::sleep(Duration::from_millis(5));
         }
-        // Let the first command finish before changing the answer.
-        thread::sleep(Duration::from_millis(50));
+        // The first command brings the settings, no level.
+        assert_eq!(recv(&rx), present(None, false, false));
         sim.set_battery(70, false, false);
 
         // No link event will come: the next poll is after `poll`, not after
@@ -1801,6 +1956,7 @@ mod tests {
         let lock_dir = temp_lock("refresh-gap");
         let probe = Probe::new(&sim, &lock_dir.1);
         let opens = probe.opens.clone();
+        let opened_at = probe.opened_at.clone();
         let (tx, rx) = mpsc::channel();
         let timing = Timing {
             min_gap: Duration::from_millis(500),
@@ -1808,7 +1964,6 @@ mod tests {
         };
         let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
         assert_eq!(recv(&rx), present(Some(82), false, false));
-        let t0 = Instant::now();
         sim.set_battery(60, false, false);
         worker.refresher().refresh();
         // Too soon after the first poll: deferred...
@@ -1816,12 +1971,12 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 1, "min_gap bypassed");
         // ...not dropped.
         assert_eq!(recv(&rx), present(Some(60), false, false));
-        assert!(
-            t0.elapsed() >= Duration::from_millis(400),
-            "{:?}",
-            t0.elapsed()
-        );
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+        // The gap runs from the end of the first command, which started
+        // before it: measured between the two starts, it is a lower bound
+        // whatever the scheduling of this thread.
+        let at = lock(&opened_at).clone();
+        assert!(at[1] - at[0] >= timing.min_gap, "{:?}", at[1] - at[0]);
         worker.stop();
         fs::remove_dir_all(&lock_dir.0).unwrap();
     }
@@ -1989,5 +2144,244 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1));
         // The worker is gone: a late click is harmless.
         refresher.refresh();
+    }
+
+    #[test]
+    fn worker_drop_stops_the_thread_despite_a_refresher() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim, tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        let _refresher = worker.refresher();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        drop(worker);
+        // The thread returns, dropping its sink.
+        let t0 = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => assert!(t0.elapsed() < Duration::from_secs(5), "worker kept running"),
+            }
+        }
+    }
+
+    /// A worker's state, without its thread, to drive [`Run::take`].
+    fn run_for(sim: &SimulatedMouse) -> Run<SimulatedMouse, Sender<TrayState>> {
+        let (tx, _rx) = mpsc::channel();
+        let (_commands_tx, commands) = mpsc::channel();
+        Run {
+            connector: sim.clone(),
+            sink: tx,
+            state: TrayState::UNKNOWN,
+            timing: EVENTS_ONLY,
+            commands,
+            last_error: None,
+            last_poll: None,
+            lock_warned: false,
+            refresh_pending: false,
+            settings_wanted: None,
+        }
+    }
+
+    #[test]
+    fn click_during_a_poll_is_answered_by_it() {
+        let mut run = run_for(&sim());
+        let end = Instant::now();
+        run.last_poll = Some(end);
+        // Asked while the command ran (or as it ended): nothing more to do.
+        let during = end - Duration::from_millis(1);
+        assert_eq!(run.take(Command::Refresh(during)), Wake::Idle);
+        assert_eq!(run.take(Command::Refresh(end)), Wake::Idle);
+        assert!(!run.refresh_pending);
+        // Asked after it: a new poll.
+        let after = end + Duration::from_millis(1);
+        assert_eq!(run.take(Command::Refresh(after)), Wake::Refresh);
+        assert!(run.refresh_pending);
+        assert_eq!(run.take(Command::Stop), Wake::Stop);
+    }
+
+    #[test]
+    fn battery_event_leaves_a_pending_refresh_alone() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("refresh-event");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            min_gap: Duration::from_millis(300),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv(&rx), present(Some(82), false, false));
+        // Deferred by `min_gap`, then a battery event comes: it would push
+        // the next poll to `fallback` (1 h) if nothing was pending.
+        sim.set_battery(60, false, false);
+        worker.refresher().refresh();
+        sim.emit(&battery(70, false));
+        assert_eq!(recv(&rx), present(Some(70), false, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(recv(&rx), present(Some(60), false, false));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    /// Feature reports sent to the simulated mouse so far.
+    fn sent(sim: &SimulatedMouse) -> usize {
+        lock(&sim.mouse.st).recebidos.len()
+    }
+
+    /// Changes a per-profile value of the simulated mouse (`p` 1-based).
+    fn set_sim(sim: &SimulatedMouse, group: u8, cmd: u8, p: u8, value: Vec<u8>) {
+        lock(&sim.mouse.st).mem.insert((2, group, cmd, p, 0), value);
+    }
+
+    /// Settings of the default simulated mouse on its receiver.
+    fn sim_settings() -> MouseSettings {
+        MouseSettings {
+            profile: 0,
+            profile_names: Default::default(),
+            dpi_stages: [400, 800, 1600, 3200, 6400].map(|v| (v, v)).to_vec(),
+            dpi_active: 2,
+            polling_hz: 1000,
+            high_polling: true,
+        }
+    }
+
+    #[test]
+    fn settings_are_read_at_session_start() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        // Battery and settings come in a single push.
+        let state = recv_full(&rx);
+        assert_eq!(state.device, present(Some(82), false, false).device);
+        assert_eq!(state.settings, Some(sim_settings()));
+        assert_eq!(sent(&sim), 1 + mouse_settings::exchanges(true));
+        worker.stop();
+    }
+
+    #[test]
+    fn settings_wait_for_the_mouse_to_wake() {
+        let sim = sim_events();
+        sim.set_battery(82, false, true);
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            wake: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv_full(&rx), present(None, false, true));
+        sim.set_battery(82, false, false);
+        sim.emit(&link(true));
+        assert_eq!(recv_full(&rx), present(None, false, false));
+        // The wake poll reads them.
+        let state = recv_full(&rx);
+        assert_eq!(state.device, present(Some(82), false, false).device);
+        assert_eq!(state.settings, Some(sim_settings()));
+        worker.stop();
+    }
+
+    #[test]
+    fn refresh_reads_the_settings_again() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
+        let before = sent(&sim);
+        // Changed elsewhere: stage 1, 125 Hz on profile 1.
+        set_sim(&sim, 1, 0x02, 1, vec![1]);
+        set_sim(&sim, 1, 0x00, 1, vec![0x08]);
+        worker.refresher().refresh();
+        let state = recv_full(&rx);
+        let mut expected = sim_settings();
+        expected.dpi_active = 0;
+        expected.polling_hz = 125;
+        assert_eq!(state.settings, Some(expected));
+        assert_eq!(sent(&sim) - before, 1 + mouse_settings::exchanges(true));
+        worker.stop();
+    }
+
+    #[test]
+    fn dpi_event_moves_the_stage_without_a_command() {
+        let sim = sim_events();
+        let lock_dir = temp_lock("dpi-event");
+        let probe = Probe::new(&sim, &lock_dir.1);
+        let opens = probe.opens.clone();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            wake: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(probe, tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
+
+        sim.emit(&dpi(1, 400));
+        let mut expected = sim_settings();
+        expected.dpi_active = 0;
+        assert_eq!(recv_full(&rx).settings, Some(expected));
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // A stage past the known table (changed elsewhere): read again,
+        // names excepted.
+        let mut table = vec![6];
+        for v in [400u16, 800, 1600, 3200, 6400, 12800] {
+            table.extend(v.to_be_bytes().repeat(2));
+        }
+        set_sim(&sim, 1, 0x01, 1, table);
+        set_sim(&sim, 1, 0x02, 1, vec![6]);
+        let before = sent(&sim);
+        sim.emit(&dpi(6, 12800));
+        let state = recv_full(&rx);
+        let settings = state.settings.expect("settings");
+        assert_eq!(settings.dpi_stages.len(), 6);
+        assert_eq!(settings.dpi_active, 5);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(sent(&sim) - before, 1 + mouse_settings::exchanges(false));
+        worker.stop();
+        fs::remove_dir_all(&lock_dir.0).unwrap();
+    }
+
+    #[test]
+    fn profile_event_reads_the_new_profile() {
+        let sim = sim_events();
+        let (tx, rx) = mpsc::channel();
+        let timing = Timing {
+            wake: Duration::from_millis(20),
+            ..EVENTS_ONLY
+        };
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, timing).unwrap();
+        assert_eq!(recv_full(&rx).settings, Some(sim_settings()));
+        // Profile 2 (1-based) is now active, at 500 Hz.
+        lock(&sim.mouse.st).ativo = 2;
+        set_sim(&sim, 1, 0x00, 2, vec![0x02]);
+        sim.emit(&[4, 0x02, 2, 0, 0, 0, 0, 0, 0]);
+        let state = recv_full(&rx);
+        let mut expected = sim_settings();
+        expected.profile = 1;
+        expected.polling_hz = 500;
+        assert_eq!(state.settings, Some(expected));
+        worker.stop();
+    }
+
+    #[test]
+    fn settings_read_failure_keeps_the_battery() {
+        let sim = sim_events();
+        // No DPI table on profile 1: the mouse never answers that read.
+        let table = lock(&sim.mouse.st).mem.remove(&(2, 1, 0x01, 1, 0)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::spawn(sim.clone(), tx, TrayState::UNKNOWN, EVENTS_ONLY).unwrap();
+        assert_eq!(recv_full(&rx), present(Some(82), false, false));
+        // Refreshing still reads the battery; the settings stay unknown.
+        sim.set_battery(60, true, false);
+        worker.refresher().refresh();
+        assert_eq!(recv_full(&rx), present(Some(60), true, false));
+        // Back: the next refresh reads them.
+        lock(&sim.mouse.st).mem.insert((2, 1, 0x01, 1, 0), table);
+        worker.refresher().refresh();
+        let state = recv_full(&rx);
+        assert_eq!(state.device, present(Some(60), true, false).device);
+        assert_eq!(state.settings, Some(sim_settings()));
+        worker.stop();
     }
 }
