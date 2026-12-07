@@ -173,10 +173,17 @@ fermeture de l'application, et tous les réglages sont alors relus, puisque
 l'application a pu les modifier.
 
 **Ouvrir le configurateur** n'apparaît que si un exécutable `wlmouse-app`
-se trouve dans le `PATH` du démon (celui de la session). Il le lance
-directement, sans shell ; les sous-menus se grisent pendant qu'il tourne.
-Lancé ainsi depuis le service systemd, il fait partie du service :
-quitter ou redémarrer le démon le ferme aussi.
+se trouve dans le `PATH` du démon. Lancé à la main, c'est celui du
+terminal ; sous le service systemd, c'est celui du gestionnaire systemd de
+l'utilisateur, qui peut ne pas contenir `~/.local/bin`. Pour l'y ajouter,
+`systemctl --user edit wlmouse-tray`, puis dans la section `[Service]` :
+`Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin` (à adapter).
+Le démon lance le configurateur sans shell ; les sous-menus se grisent
+pendant qu'il tourne. Sous le service, il le lance via
+`systemd-run --user --scope` dans une unité à part : quitter ou redémarrer
+le démon ne le ferme pas. Si `systemd-run` est introuvable, il le lance
+directement, et le configurateur s'arrête alors avec le service (le
+journal le signale).
 
 Limite connue : on ne sait pas encore si la souris garde l'étage de DPI,
 le profil et le polling choisis après un débranchement ou un changement de

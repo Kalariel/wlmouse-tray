@@ -4,11 +4,19 @@
 //! The lookup runs each time the menu is built (a `stat` per `PATH`
 //! entry), on the `PATH` the daemon started with: installing or removing
 //! the app shows or hides the entry without a restart. The app is started
-//! directly (no shell), in its own process group, with a thread waiting for
+//! without a shell, in its own process group, with a thread waiting for
 //! it so that it never lingers as a zombie. While it runs the device worker
 //! sends nothing to the mouse ([`crate::device_worker::APP_PROCESS`]).
+//!
+//! Under systemd (the user unit in `contrib/`), a child started directly
+//! would belong to the service's cgroup and be killed when the service
+//! stops or restarts. The app is then started through
+//! `systemd-run --user --scope`, which moves itself into a new transient
+//! scope and execs the app there (same PID: the waiting thread still reaps
+//! the app itself). Without `systemd-run`, or if it cannot be started, the
+//! app is started directly, as outside systemd.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -39,17 +47,90 @@ pub fn find(path: &OsStr) -> Option<PathBuf> {
     find_in(path, APP_PROCESS)
 }
 
-/// Starts `program` without waiting for it. Its standard input and output
-/// are closed, its errors go to the daemon's (the journal). A thread reaps
-/// it when it exits.
+/// Set by systemd in the environment of the processes of a unit: the
+/// daemon runs as a service.
+const SYSTEMD_ENV: &str = "INVOCATION_ID";
+
+/// Starts a command in a transient scope of the user's service manager.
+const SYSTEMD_RUN: &str = "systemd-run";
+
+/// The command line starting `program`: through `systemd_run` (already
+/// looked up) in a scope of its own when the daemon runs `under_systemd`,
+/// otherwise `program` alone. `program` is an absolute path (from
+/// [`find`]): `systemd-run` would look a bare name up in the service
+/// manager's `PATH`.
+pub fn command_line(
+    program: &Path,
+    under_systemd: bool,
+    systemd_run: Option<&Path>,
+) -> Vec<OsString> {
+    match systemd_run.filter(|_| under_systemd) {
+        Some(systemd_run) => vec![
+            systemd_run.into(),
+            "--user".into(),
+            "--scope".into(),
+            // Unloaded once the app has exited, even after a failure.
+            "--collect".into(),
+            "--quiet".into(),
+            "--".into(),
+            program.into(),
+        ],
+        None => vec![program.into()],
+    }
+}
+
+/// Starts `program` without waiting for it, out of the service's cgroup
+/// when the daemon runs under systemd (see the module documentation).
+/// Its standard input and output are closed, its errors go to the daemon's
+/// (the journal). A thread reaps it when it exits.
 pub fn launch(program: &Path) -> io::Result<()> {
+    let under_systemd = std::env::var_os(SYSTEMD_ENV).is_some_and(|v| !v.is_empty());
+    launch_from(
+        program,
+        under_systemd,
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )
+}
+
+/// [`launch`], `under_systemd` or not, looking `systemd-run` up in `path`.
+fn launch_from(program: &Path, under_systemd: bool, path: &OsStr) -> io::Result<()> {
+    if !under_systemd {
+        return spawn_reaped(&command_line(program, false, None));
+    }
+    let Some(systemd_run) = find_in(path, SYSTEMD_RUN) else {
+        eprintln!(
+            "wlmouse-tray : {SYSTEMD_RUN} introuvable dans le PATH : {} lancé \
+             directement, il s'arrêtera avec le service",
+            program.display()
+        );
+        return spawn_reaped(&command_line(program, false, None));
+    };
+    match spawn_reaped(&command_line(program, true, Some(&systemd_run))) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "wlmouse-tray : lancement de {} impossible ({e}) : {} lancé \
+                 directement, il s'arrêtera avec le service",
+                systemd_run.display(),
+                program.display()
+            );
+            spawn_reaped(&command_line(program, false, None))
+        }
+    }
+}
+
+/// Spawns `argv` (non-empty, no shell) and reaps it from a thread.
+fn spawn_reaped(argv: &[OsString]) -> io::Result<()> {
+    let (program, args) = argv.split_first().expect("empty command line");
     let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         // Not tied to the daemon's terminal (Ctrl-C when run by hand).
         .process_group(0)
         .spawn()?;
-    let name = program.display().to_string();
+    // The app's path, last in both forms of the command line.
+    let name = argv[argv.len() - 1].to_string_lossy().into_owned();
     thread::Builder::new()
         .name("configurator-wait".to_owned())
         .spawn(move || match child.wait() {
@@ -65,7 +146,6 @@ pub fn launch(program: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
     use std::fs;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -140,13 +220,46 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        launch(&script).unwrap();
-        let t0 = std::time::Instant::now();
-        while !marker.exists() {
-            assert!(t0.elapsed().as_secs() < 5, "never ran");
-            thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(launch(&root.join("missing")).is_err());
+        let wait_for_marker = || {
+            let t0 = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(t0.elapsed().as_secs() < 5, "never ran");
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::remove_file(&marker).unwrap();
+        };
+        // Outside systemd, whatever the environment of the tests.
+        launch_from(&script, false, OsStr::new("")).unwrap();
+        wait_for_marker();
+        // Under systemd without `systemd-run` in PATH: started directly.
+        launch_from(&script, true, OsStr::new("")).unwrap();
+        wait_for_marker();
+        assert!(launch_from(&root.join("missing"), false, OsStr::new("")).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn command_line_uses_a_scope_under_systemd_only() {
+        let app = Path::new("/home/u/.local/bin/wlmouse-app");
+        let run = Path::new("/usr/bin/systemd-run");
+        let direct: Vec<OsString> = vec![app.into()];
+        assert_eq!(command_line(app, false, None), direct);
+        // Not under systemd: never through systemd-run.
+        assert_eq!(command_line(app, false, Some(run)), direct);
+        // Under systemd without systemd-run: direct.
+        assert_eq!(command_line(app, true, None), direct);
+        let scoped: Vec<OsString> = [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--",
+            "/home/u/.local/bin/wlmouse-app",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(command_line(app, true, Some(run)), scoped);
     }
 }
