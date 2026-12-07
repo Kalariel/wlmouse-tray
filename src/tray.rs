@@ -224,20 +224,23 @@ impl BeastTray {
         }
     }
 
-    /// Launches the configurator at `program`, then asks the worker for a
+    /// Launches the configurator at `program`, then, once the app shows up
+    /// in `/proc` (see [`configurator::launch`]), asks the worker for a
     /// reading: it finds the app running, greys the menu at once, and reads
-    /// again (settings included) once the app has quit.
+    /// again (settings included) once the app has quit. The wait runs off
+    /// the menu thread.
     fn open_configurator(&self, program: &std::path::Path) {
-        match configurator::launch(program) {
-            Ok(()) => {
-                if let Some(remote) = &self.remote {
-                    remote.refresh();
-                }
+        let remote = self.remote.clone();
+        let on_visible = move || {
+            if let Some(remote) = remote {
+                remote.refresh();
             }
-            Err(e) => eprintln!(
+        };
+        if let Err(e) = configurator::launch(program, on_visible) {
+            eprintln!(
                 "wlmouse-tray : lancement de {} impossible : {e}",
                 program.display()
-            ),
+            );
         }
     }
 

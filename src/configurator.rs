@@ -15,14 +15,21 @@
 //! scope and execs the app there (same PID: the waiting thread still reaps
 //! the app itself). Without `systemd-run`, or if it cannot be started, the
 //! app is started directly, as outside systemd.
+//!
+//! `systemd-run` asks the service manager for the scope before it execs
+//! the app: the waiting thread tells the caller once the app shows up in
+//! `/proc`, so that the worker finds it running on its next reading.
 
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::device_worker::APP_PROCESS;
 
@@ -79,23 +86,43 @@ pub fn command_line(
     }
 }
 
+/// How long the waiting thread waits for the app to show up in `/proc`
+/// before calling `on_visible` anyway.
+const VISIBLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the waiting thread looks at the child meanwhile.
+const VISIBLE_POLL: Duration = Duration::from_millis(20);
+
 /// Starts `program` without waiting for it, out of the service's cgroup
 /// when the daemon runs under systemd (see the module documentation).
 /// Its standard input and output are closed, its errors go to the daemon's
 /// (the journal). A thread reaps it when it exits.
-pub fn launch(program: &Path) -> io::Result<()> {
+///
+/// That thread first calls `on_visible` once the started process shows up
+/// in `/proc` as `program` (its `comm`), the way the device worker looks
+/// for the app: through `systemd-run`, `spawn` returns before the app has
+/// been exec'd. It calls it anyway if the process exits first or after
+/// [`VISIBLE_TIMEOUT`].
+pub fn launch(program: &Path, on_visible: impl FnOnce() + Send + 'static) -> io::Result<()> {
     let under_systemd = std::env::var_os(SYSTEMD_ENV).is_some_and(|v| !v.is_empty());
     launch_from(
         program,
         under_systemd,
         &std::env::var_os("PATH").unwrap_or_default(),
+        on_visible,
     )
 }
 
 /// [`launch`], `under_systemd` or not, looking `systemd-run` up in `path`.
-fn launch_from(program: &Path, under_systemd: bool, path: &OsStr) -> io::Result<()> {
+fn launch_from(
+    program: &Path,
+    under_systemd: bool,
+    path: &OsStr,
+    on_visible: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
+    let direct = || command_line(program, false, None);
     if !under_systemd {
-        return spawn_reaped(&command_line(program, false, None));
+        return spawn_reaped(&direct(), on_visible);
     }
     let Some(systemd_run) = find_in(path, SYSTEMD_RUN) else {
         eprintln!(
@@ -103,10 +130,11 @@ fn launch_from(program: &Path, under_systemd: bool, path: &OsStr) -> io::Result<
              directement, il s'arrêtera avec le service",
             program.display()
         );
-        return spawn_reaped(&command_line(program, false, None));
+        return spawn_reaped(&direct(), on_visible);
     };
-    match spawn_reaped(&command_line(program, true, Some(&systemd_run))) {
-        Ok(()) => Ok(()),
+    let scoped = command_line(program, true, Some(&systemd_run));
+    match spawn(&scoped) {
+        Ok(child) => reap(child, &scoped, on_visible),
         Err(e) => {
             eprintln!(
                 "wlmouse-tray : lancement de {} impossible ({e}) : {} lancé \
@@ -114,39 +142,121 @@ fn launch_from(program: &Path, under_systemd: bool, path: &OsStr) -> io::Result<
                 systemd_run.display(),
                 program.display()
             );
-            spawn_reaped(&command_line(program, false, None))
+            spawn_reaped(&direct(), on_visible)
         }
     }
 }
 
 /// Spawns `argv` (non-empty, no shell) and reaps it from a thread.
-fn spawn_reaped(argv: &[OsString]) -> io::Result<()> {
+fn spawn_reaped(argv: &[OsString], on_visible: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    let child = spawn(argv)?;
+    reap(child, argv, on_visible)
+}
+
+/// Spawns `argv` (non-empty, no shell), detached from the daemon's
+/// terminal.
+fn spawn(argv: &[OsString]) -> io::Result<Child> {
     let (program, args) = argv.split_first().expect("empty command line");
-    let mut child = Command::new(program)
+    Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         // Not tied to the daemon's terminal (Ctrl-C when run by hand).
         .process_group(0)
-        .spawn()?;
-    // The app's path, last in both forms of the command line.
-    let name = argv[argv.len() - 1].to_string_lossy().into_owned();
+        .spawn()
+}
+
+/// Waits for `child`, started from `argv`, from a thread: first until it
+/// runs the app (the last element of `argv`), then calls `on_visible`,
+/// then reaps it.
+fn reap(
+    mut child: Child,
+    argv: &[OsString],
+    on_visible: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
+    let app = PathBuf::from(&argv[argv.len() - 1]);
+    let starter = (argv.len() > 1).then(|| argv[0].to_string_lossy().into_owned());
     thread::Builder::new()
         .name("configurator-wait".to_owned())
-        .spawn(move || match child.wait() {
-            Ok(status) if !status.success() => {
-                eprintln!("wlmouse-tray : {name} s'est terminé : {status}");
+        .spawn(move || {
+            let seen = wait_visible(&mut child, &comm_of(&app), VISIBLE_TIMEOUT);
+            on_visible();
+            let status = match seen {
+                Visible::Exited(status) => Ok(status),
+                Visible::Seen | Visible::TimedOut => child.wait(),
+            };
+            match status {
+                Ok(status) if !status.success() => {
+                    eprintln!(
+                        "wlmouse-tray : {}",
+                        exit_message(starter.as_deref(), &app, &status)
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("wlmouse-tray : attente de {} : {e}", app.display()),
             }
-            Ok(_) => {}
-            Err(e) => eprintln!("wlmouse-tray : attente de {name} : {e}"),
         })?;
     Ok(())
+}
+
+/// The log line for a started command that exited with `status`: names
+/// the program actually started (`starter`, `systemd-run`) when the app
+/// went through it, since it may have failed before running the app.
+fn exit_message(starter: Option<&str>, app: &Path, status: &impl std::fmt::Display) -> String {
+    match starter {
+        Some(starter) => format!(
+            "{starter} (lançant {}) s'est terminé : {status}",
+            app.display()
+        ),
+        None => format!("{} s'est terminé : {status}", app.display()),
+    }
+}
+
+/// What [`wait_visible`] saw.
+#[derive(Debug)]
+enum Visible {
+    /// The child runs `comm`.
+    Seen,
+    /// The child exited first.
+    Exited(ExitStatus),
+    /// Neither, within the time limit.
+    TimedOut,
+}
+
+/// The `comm` the kernel gives a process exec'd from `program`: its file
+/// name, cut to 15 bytes.
+fn comm_of(program: &Path) -> Vec<u8> {
+    let name = program.file_name().unwrap_or_default().as_bytes();
+    name[..name.len().min(15)].to_vec()
+}
+
+/// Waits until `child` runs a program whose `comm` is `comm`, until it
+/// exits (reaped: its status is returned), or `timeout`.
+fn wait_visible(child: &mut Child, comm: &[u8], timeout: Duration) -> Visible {
+    let comm_path = PathBuf::from(format!("/proc/{}/comm", child.id()));
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Visible::Exited(status),
+            Ok(None) => {}
+            // Cannot tell: let the final `wait` report it.
+            Err(_) => return Visible::TimedOut,
+        }
+        if fs::read(&comm_path).is_ok_and(|c| c.strip_suffix(b"\n").unwrap_or(&c) == comm) {
+            return Visible::Seen;
+        }
+        if t0.elapsed() >= timeout {
+            return Visible::TimedOut;
+        }
+        thread::sleep(VISIBLE_POLL);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::device_worker::process_running;
+    use std::sync::mpsc;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -209,33 +319,171 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    fn script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn wait_for(marker: &Path) {
+        let t0 = Instant::now();
+        while !marker.exists() {
+            assert!(t0.elapsed().as_secs() < 5, "never ran");
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(marker).unwrap();
+    }
+
+    /// An `on_visible` that reports on the returned channel.
+    fn notifier() -> (impl FnOnce() + Send + 'static, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            move || {
+                let _ = tx.send(());
+            },
+            rx,
+        )
+    }
+
+    const NOTIFIED: Duration = Duration::from_secs(5);
+
     #[test]
     fn launch_starts_without_waiting() {
         let root = temp_dir("launch");
         let marker = root.join("ran");
-        let script = root.join("app");
-        fs::write(
-            &script,
-            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let wait_for_marker = || {
-            let t0 = std::time::Instant::now();
-            while !marker.exists() {
-                assert!(t0.elapsed().as_secs() < 5, "never ran");
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            fs::remove_file(&marker).unwrap();
-        };
+        let app = root.join("app");
+        script(&app, &format!("touch '{}'\n", marker.display()));
         // Outside systemd, whatever the environment of the tests.
-        launch_from(&script, false, OsStr::new("")).unwrap();
-        wait_for_marker();
+        let (on_visible, visible) = notifier();
+        launch_from(&app, false, OsStr::new(""), on_visible).unwrap();
+        wait_for(&marker);
+        visible.recv_timeout(NOTIFIED).unwrap();
         // Under systemd without `systemd-run` in PATH: started directly.
-        launch_from(&script, true, OsStr::new("")).unwrap();
-        wait_for_marker();
-        assert!(launch_from(&root.join("missing"), false, OsStr::new("")).is_err());
+        let (on_visible, visible) = notifier();
+        launch_from(&app, true, OsStr::new(""), on_visible).unwrap();
+        wait_for(&marker);
+        visible.recv_timeout(NOTIFIED).unwrap();
+        assert!(launch_from(&root.join("missing"), false, OsStr::new(""), || {}).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scoped_launch_notifies_once_the_app_runs() {
+        let root = temp_dir("scoped");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let (args, stop) = (root.join("args"), root.join("stop"));
+        // A fake `systemd-run`: records its arguments, takes its time (the
+        // real one makes a D-Bus call), then execs the app (its last
+        // argument) in the same process.
+        script(
+            &bin.join(SYSTEMD_RUN),
+            &format!(
+                "echo \"$@\" > '{}'\nsleep 0.3\nfor a; do last=$a; done\nexec \"$last\"\n",
+                args.display()
+            ),
+        );
+        // A `comm` of its own (at most 15 bytes), running until told to stop.
+        let name = format!("fa{}", std::process::id());
+        let app = root.join(&name);
+        script(
+            &app,
+            &format!(
+                "i=0\nwhile [ ! -e '{}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n",
+                stop.display()
+            ),
+        );
+        let (tx, seen) = mpsc::channel();
+        let probe = name.clone();
+        launch_from(&app, true, bin.as_os_str(), move || {
+            let _ = tx.send(process_running(Path::new("/proc"), &probe));
+        })
+        .unwrap();
+        // Notified only once the app shows up the way the worker looks for it.
+        assert!(
+            seen.recv_timeout(NOTIFIED).unwrap(),
+            "{name} not running yet"
+        );
+        assert_eq!(
+            fs::read_to_string(&args).unwrap(),
+            format!("--user --scope --collect --quiet -- {}\n", app.display())
+        );
+        fs::write(&stop, "").unwrap();
+        let t0 = Instant::now();
+        while process_running(Path::new("/proc"), &name) {
+            assert!(t0.elapsed().as_secs() < 5, "{name} never stopped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scoped_launch_falls_back_to_a_direct_start() {
+        let root = temp_dir("fallback");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        // Executable, but cannot be started: its interpreter is missing.
+        let run = bin.join(SYSTEMD_RUN);
+        fs::write(&run, "#!/nonexistent/interpreter\n").unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = root.join("ran");
+        let app = root.join("app");
+        script(&app, &format!("touch '{}'\n", marker.display()));
+        let (on_visible, visible) = notifier();
+        launch_from(&app, true, bin.as_os_str(), on_visible).unwrap();
+        wait_for(&marker);
+        visible.recv_timeout(NOTIFIED).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn wait_visible_sees_the_comm_an_exit_or_the_time_limit() {
+        let sleeper = || Command::new("sleep").arg("5").spawn().unwrap();
+        let mut child = sleeper();
+        assert!(matches!(
+            wait_visible(&mut child, b"sleep", NOTIFIED),
+            Visible::Seen
+        ));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let mut child = sleeper();
+        let t0 = Instant::now();
+        assert!(matches!(
+            wait_visible(&mut child, b"wlmouse-app", Duration::from_millis(100)),
+            Visible::TimedOut
+        ));
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        match wait_visible(&mut child, b"wlmouse-app", NOTIFIED) {
+            Visible::Exited(status) => assert_eq!(status.code(), Some(3)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn comm_is_the_file_name_cut_to_15_bytes() {
+        assert_eq!(comm_of(Path::new("/usr/bin/wlmouse-app")), b"wlmouse-app");
+        assert_eq!(
+            comm_of(Path::new("/opt/a-very-long-program-name")),
+            b"a-very-long-pro"
+        );
+    }
+
+    #[test]
+    fn exit_message_names_the_program_started() {
+        let app = Path::new("/home/u/.local/bin/wlmouse-app");
+        assert_eq!(
+            exit_message(Some("/usr/bin/systemd-run"), app, &"exit status: 1"),
+            "/usr/bin/systemd-run (lançant /home/u/.local/bin/wlmouse-app) \
+             s'est terminé : exit status: 1"
+        );
+        assert_eq!(
+            exit_message(None, app, &"exit status: 1"),
+            "/home/u/.local/bin/wlmouse-app s'est terminé : exit status: 1"
+        );
     }
 
     #[test]
