@@ -23,6 +23,72 @@ cargo build --release
 
 Le binaire se trouve ensuite dans `target/release/wlmouse-tray`.
 
+## Installation
+
+Tout se fait dans le compte de l'utilisateur, sans `sudo` (sauf, au besoin,
+la règle udev ci-dessous).
+
+1. Compiler et installer le binaire dans `~/.cargo/bin/` :
+
+   ```sh
+   cargo install --path . --locked
+   ```
+
+2. Installer le service systemd utilisateur, qui lance le démon avec la
+   session graphique (Plasma 6 atteint `graphical-session.target`) et le
+   relance en cas de plantage :
+
+   ```sh
+   mkdir -p ~/.config/systemd/user
+   cp contrib/wlmouse-tray.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now wlmouse-tray.service
+   ```
+
+   Le service suppose le binaire dans `~/.cargo/bin/wlmouse-tray` ; si
+   `CARGO_INSTALL_ROOT` ou `CARGO_HOME` pointe ailleurs, adapter la ligne
+   `ExecStart=` de la copie.
+
+3. Suivre les messages du démon :
+
+   ```sh
+   journalctl --user -u wlmouse-tray -f
+   ```
+
+   (`systemctl --user status wlmouse-tray` pour l'état du service.)
+   Menu → « Quitter » arrête le démon sans qu'il soit relancé ; il revient à
+   la session suivante, ou avec `systemctl --user start wlmouse-tray`.
+
+Pour mettre à jour : relancer `cargo install --path . --locked`, puis
+`systemctl --user restart wlmouse-tray`.
+
+### Accès à la souris
+
+Le démon ouvre les nœuds `/dev/hidraw*` de la souris en lecture et en
+écriture. Vérifier avec `ls -l /dev/hidraw*` : s'ils sont par exemple
+`crw-rw---- root users` et que l'utilisateur est dans le groupe `users`
+(`id`), il n'y a rien à faire. Sinon, la règle udev proposée par
+[joaquimoiio/softwares](https://github.com/joaquimoiio/softwares) donne
+l'accès à l'utilisateur de la session (c'est la seule étape qui demande
+`sudo`) :
+
+```
+# /etc/udev/rules.d/70-perifericos-hid.rules
+KERNEL=="hidraw*", ATTRS{idVendor}=="36a7", TAG+="uaccess"
+```
+
+puis `sudo udevadm control --reload && sudo udevadm trigger` (ou
+débrancher et rebrancher le récepteur).
+
+### Désinstallation
+
+```sh
+systemctl --user disable --now wlmouse-tray.service
+rm ~/.config/systemd/user/wlmouse-tray.service
+systemctl --user daemon-reload
+cargo uninstall wlmouse-tray
+```
+
 ## Utilisation
 
 ```sh
@@ -67,7 +133,7 @@ démarre déjà sous un seuil, l'alerte correspondante s'affiche une fois.
 Les seuils sont fixes pour l'instant.
 
 Les nœuds `/dev/hidraw*` de la souris doivent être lisibles et inscriptibles
-par l'utilisateur (règle udev, par exemple via le groupe `users`).
+par l'utilisateur (voir « Accès à la souris » ci-dessus).
 
 ## Démonstration
 
