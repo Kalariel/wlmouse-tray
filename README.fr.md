@@ -17,6 +17,9 @@ dans la zone de notification (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 - Le démon suit la souris branchée par câble ou par le récepteur sans fil, et
   bascule tout seul de l'un à l'autre.
 - Un service systemd utilisateur le lance avec la session graphique.
+- L'interface est en français quand la langue du système est le français,
+  en anglais sinon ; le menu permet aussi de choisir la langue (voir
+  « Langue » ci-dessous).
 
 ## Crédits
 
@@ -144,8 +147,8 @@ WLMOUSE_TRAY_DEBUG=1 cargo run --release
 ### Menu
 
 Le clic droit ouvre le menu : l'état de la batterie, puis trois
-sous-menus, puis « Ouvrir le configurateur » (si disponible) et
-« Quitter ».
+sous-menus, puis « Ouvrir le configurateur » (si disponible),
+« Language / Langue » et « Quitter ».
 
 - **DPI** : les étages de DPI du profil actif, tels que réglés dans la
   souris (« 800 », ou « 800×600 » si X et Y diffèrent) ; l'étage actif est
@@ -192,10 +195,49 @@ le profil et le polling choisis après un débranchement ou un changement de
 récepteur. Le démon relit tout à chaque nouvelle connexion, le menu
 montre donc toujours ce que la souris annonce.
 
+### Langue
+
+L'interface (menu, infobulle, notifications, `--help`) est en français
+quand la langue du système est le français, en anglais sinon. La langue
+est tirée de la première variable non vide parmi `LC_ALL`, `LC_MESSAGES`
+et `LANG` ; comme avec gettext, la première entrée de `LANGUAGE` passe
+devant, sauf si la locale est `C` ou `POSIX`. Les messages du journal ne
+sont pas traduits.
+
+Le sous-menu **Language / Langue** (titré dans les deux langues pour être
+trouvé dans l'une comme dans l'autre) propose « Auto (système) », qui suit
+les variables ci-dessus, « English » et « Français ». Le changement
+s'applique aussitôt au menu et à l'infobulle, ainsi qu'aux notifications
+suivantes.
+
+Le choix est enregistré dans `$XDG_CONFIG_HOME/wlmouse-tray/config` (par
+défaut `~/.config/wlmouse-tray/config`) et relu au démarrage. C'est un
+fichier texte de lignes `clé=valeur` ; les lignes vides, celles qui
+commencent par `#` et les clés inconnues sont ignorées :
+
+```
+# auto, en ou fr
+lang=auto
+```
+
+Sans fichier, c'est `auto` ; une valeur invalide revient aussi à `auto`,
+avec un avertissement dans le journal. Si le fichier ne peut pas être
+écrit, le choix s'applique quand même jusqu'à l'arrêt du démon (le journal
+le signale).
+
+Sous le service systemd, le démon hérite de l'environnement du
+gestionnaire utilisateur, qui contient normalement le `LANG` de la session
+(`systemctl --user show-environment` l'affiche). Pour forcer la langue
+d'« Auto » pour le seul démon, `systemctl --user edit wlmouse-tray`, puis
+dans la section `[Service]` : `Environment=LC_MESSAGES=en_US.UTF-8` (ou
+`fr_FR.UTF-8`), et redémarrer le service.
+
 ### Alertes de batterie faible
 
 Une notification de bureau prévient quand la batterie descend à 20 %
-(« Pense à la brancher. »), puis une seconde, critique, à 10 %. Chacune ne
+(« Souris Beast Max : 20 % », « Pense à la brancher. »), puis une seconde,
+critique, à 10 % (« Batterie presque vide : branche-la maintenant. »).
+Chacune ne
 s'affiche qu'une fois ; elles se réarment seulement quand le niveau repasse
 au-dessus de 25 %, pour éviter d'en recevoir une à chaque petite variation
 autour du seuil ou à chaque faux contact du câble de charge. Aucune alerte

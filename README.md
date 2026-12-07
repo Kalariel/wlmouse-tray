@@ -16,9 +16,8 @@ in the system tray (KDE Plasma 6 / Wayland, via StatusNotifierItem).
 - The daemon follows the mouse whether it is connected by cable or through
   the wireless receiver, and switches between the two on its own.
 - A systemd user service starts it with the graphical session.
-
-The interface (menu labels, tooltip, notifications) is currently in French;
-the labels quoted below are given as they appear, with an English gloss.
+- The interface is in English, or in French when the system language is
+  French; the menu also lets you pick the language (see "Language" below).
 
 ## Credits
 
@@ -48,7 +47,7 @@ needed, for the udev rule below).
 2. Install the systemd user service, which starts the daemon with the
    graphical session (Plasma 6 reaches `graphical-session.target`) and
    restarts it if it crashes. First quit any instance started by hand
-   (right-click → **Quitter** (Quit)), otherwise two icons will show up:
+   (right-click → **Quit**), otherwise two icons will show up:
 
    ```sh
    mkdir -p ~/.config/systemd/user
@@ -68,7 +67,7 @@ needed, for the udev rule below).
    ```
 
    (`systemctl --user status wlmouse-tray` for the service status.)
-   Right-click → **Quitter** stops the daemon without it being restarted; it
+   Right-click → **Quit** stops the daemon without it being restarted; it
    comes back at the next session, or with `systemctl --user start wlmouse-tray`.
 
 To update: run `cargo install --path . --locked` again, then
@@ -120,7 +119,7 @@ if the previous command was less than a second ago, if `wlmouse-app` is
 running or if the lock below is held, it waits until the way is clear
 (checked every second) and then goes out on its own. Several clicks in
 quick succession give only one reading; a sleeping mouse shows as
-"en veille" (asleep), with no retry. If the mouse is not detected, the
+"asleep", with no retry. If the mouse is not detected, the
 click simply restarts the search.
 
 Before each command, it takes an exclusive lock (`flock`), without
@@ -144,17 +143,17 @@ WLMOUSE_TRAY_DEBUG=1 cargo run --release
 ### Menu
 
 Right-clicking opens the menu: the battery status, then three submenus,
-then **Ouvrir le configurateur** (Open the configurator, if available) and
-**Quitter** (Quit).
+then **Open configurator** (if available), **Language / Langue** and
+**Quit**.
 
 - **DPI**: the DPI stages of the active profile, as set in the mouse
   ("800", or "800×600" if X and Y differ); the active stage is checked.
   Picking a stage activates it; the table itself is never modified. A press
   on the mouse's DPI button is picked up immediately.
-- **Profil** (Profile): the mouse's three profiles. The factory names are
-  not readable, so they often show as "Profil 1", "Profil 2", "Profil 3".
+- **Profile**: the mouse's three profiles. The factory names are
+  not readable, so they often show as "Profile 1", "Profile 2", "Profile 3".
   After a profile change, its DPI and polling rate are re-read.
-- **Polling**: 125, 250, 500 and 1000 Hz over the cable; through the
+- **Polling rate**: 125, 250, 500 and 1000 Hz over the cable; through the
   wireless receiver, 2000, 4000 and 8000 Hz as well. Since the 4K and 8K
   receivers share the same USB ID, they cannot be told apart: all rates are
   offered, and the mouse rejects those its receiver does not support (the
@@ -172,7 +171,7 @@ dropped (and logged) rather than kept for later; the menu comes back about
 a second after the application closes, and all settings are then re-read,
 since the application may have changed them.
 
-**Ouvrir le configurateur** only appears if a `wlmouse-app` executable is
+**Open configurator** only appears if a `wlmouse-app` executable is
 in the daemon's `PATH`. When started by hand, that is the terminal's;
 under the systemd service, it is the user's systemd manager's, which may
 not include `~/.local/bin`. To add it, run
@@ -190,17 +189,51 @@ DPI stage, profile and polling rate after being unplugged or switched to
 another receiver. The daemon re-reads everything on each new connection,
 so the menu always shows what the mouse reports.
 
+### Language
+
+The interface (menu, tooltip, notifications, `--help`) is in French when
+the system language is French, in English otherwise. The language is taken
+from the first non-empty of `LC_ALL`, `LC_MESSAGES` and `LANG`; as with
+gettext, the first entry of `LANGUAGE` takes precedence over them unless
+the locale is `C` or `POSIX`. Journal messages are not translated.
+
+The **Language / Langue** submenu (titled in both languages so it can be
+found either way) offers **Auto (system)**, which follows the variables
+above, **English** and **Français**. The change applies at once to the menu
+and tooltip, and to the next notifications.
+
+The choice is saved in `$XDG_CONFIG_HOME/wlmouse-tray/config` (by default
+`~/.config/wlmouse-tray/config`) and read at startup. It is a plain text
+file of `key=value` lines; blank lines and lines starting with `#` are
+ignored, as are unknown keys:
+
+```
+# auto, en or fr
+lang=auto
+```
+
+A missing file means `auto`; an invalid value also falls back to `auto`,
+with a warning in the journal. If the file cannot be written, the choice
+still applies until the daemon stops (the journal says so).
+
+Under the systemd service, the daemon inherits the user manager's
+environment, which normally includes the session's `LANG`
+(`systemctl --user show-environment` shows it). To force a language for
+"Auto" only for the daemon, run `systemctl --user edit wlmouse-tray`, then
+in the `[Service]` section: `Environment=LC_MESSAGES=en_US.UTF-8` (or
+`fr_FR.UTF-8`), and restart the service.
+
 ### Low battery alerts
 
-A desktop notification warns when the battery drops to 20 %
-("Pense à la brancher.", i.e. "Remember to plug it in."), then a second,
-critical one at 10 %. Each is shown only once; they re-arm only when the
-level goes back above 25 %, to avoid getting one on every small fluctuation
-around the threshold or every loose contact of the charging cable. No
-alert while charging; a level read as 0 % is ignored (it is not a real
-measurement); a sleeping mouse counts with its last known level. If the
-daemon starts already below a threshold, the corresponding alert is shown
-once. The thresholds are fixed for now.
+A desktop notification warns when the battery drops to 20 % ("Beast Max
+mouse: 20%", "Remember to plug it in."), then a second, critical one at
+10 % ("Battery almost empty: plug it in now."). Each is shown only once; they
+re-arm only when the level goes back above 25 %, to avoid getting one on
+every small fluctuation around the threshold or every loose contact of the
+charging cable. No alert while charging; a level read as 0 % is ignored
+(it is not a real measurement); a sleeping mouse counts with its last
+known level. If the daemon starts already below a threshold, the
+corresponding alert is shown once. The thresholds are fixed for now.
 
 The mouse's `/dev/hidraw*` nodes must be readable and writable by the user
 (see "Mouse access" above).
@@ -216,7 +249,7 @@ cargo run --release -- --demo
 ```
 
 Below 20 % and not charging, the item switches to "NeedsAttention" status.
-Right-click → **Quitter** to stop.
+Right-click → **Quit** to stop.
 
 The `--simulado` mode connects the real battery-reading code to the
 simulated mouse from `wlmouse-core`, whose state changes every 2 seconds
